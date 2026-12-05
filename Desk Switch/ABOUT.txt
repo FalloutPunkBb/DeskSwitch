@@ -1,0 +1,154 @@
+Desk Switch
+===========
+Layout buttons on the desktop swap which shortcuts are showing.
+This folder stores the sets. It does not show on the screen.
+The icons you see live in the normal Desktop folder.
+Start here.txt is the short version of this file.
+
+First time
+----------
+Unzip the download. It can stay in Downloads.
+Double-click Install.
+On a new PC, Install creates a folder named Desk Switch Main Install in your user folder, next to Documents and Downloads, and sets that copy up.
+Example: C:\Users\<name>\Desk Switch Main Install
+The unzipped copy can be deleted. Leave Desk Switch Main Install. Your layouts are stored there.
+That puts the layout buttons on the desktop and starts the screen watcher when you sign in.
+If this PC already starts Desk Switch from another folder, Install leaves that one alone. Update still updates that folder.
+
+You start with two layouts:
+  1 Clear                 only the buttons. Cannot be removed. Does not save shortcuts.
+  2 Settings and Configs  Add layout, Remove layout, Start here, About, and the other tools. Cannot be removed.
+Shortcuts that were already on the desktop go into Parking. Clear stays empty. Open Parking Bin to use them. Uninstall puts those back on the desktop.
+Add layout makes the next layout, up through Ctrl+Alt+9. The new layout opens on screen.
+
+Buttons stay on every layout. The filled icon with the bar under the letter is the layout you are on.
+From another seat, double-click a button. Drag a button to the taskbar if you want a single click.
+The layout buttons stay where you put them until Reset all layouts.
+
+Desk hotkeys, without the Win key:
+  Ctrl+Alt+1 Clear
+  Ctrl+Alt+2 Settings and Configs
+A new layout gets the next number.
+
+Taking it off
+-------------
+Double-click Uninstall in this folder.
+That removes the layout buttons, the bins, and the sign-in watcher for this folder.
+Shortcuts that Install put in Parking are put back on the desktop.
+A button pinned to the taskbar is removed when it points at this folder.
+Saved layouts stay in this folder. Program shortcuts stay on the desktop.
+Delete this folder afterward if you want the saved layouts gone too.
+If this PC starts Desk Switch from a different folder, that copy keeps running.
+
+Updating
+--------
+Unzip the new Desk Switch somewhere else. Do not unzip it on top of the copy you already use.
+Double-click Update inside the new copy.
+That replaces the program files in the installed copy. Layouts, shortcuts, and saved spots stay.
+The layout buttons are pointed at that folder again, including buttons that still opened a deleted copy.
+The unzipped copy can be deleted. Leave the installed folder. That one holds your layouts.
+Running Update inside the copy you already use does not change it.
+If you deleted the installed folder, the saved layouts went with it. Unzip a new copy and double-click Install. That starts again. Update has nothing left to update.
+
+Adding a shortcut to a layout
+-----------------------------
+1. Open that layout first. Not Clear.
+2. Put the shortcut on the screen, or drop it into that layout's folder. Drag a shortcut, not a program's .exe.
+3. Click a different layout button.
+Or drop a shortcut onto another layout's button. It moves there and leaves the screen you are on.
+Dropping a shortcut on Clear puts it back on every layout. Clear does not keep it.
+Leaving the layout saves the items and their spots. Icons that were already on the screen, including ones that came in with Clear, join the layout you just left. They stop showing on the other layouts.
+The first time a layout keeps shortcuts, Desk Switch says so once.
+Clicking the same layout again puts the icons back where they were when you entered.
+
+A shortcut dropped while Clear is showing stays on every layout until you leave some other layout with that icon still on the screen.
+That other layout is the one that keeps it. Open the layout you want, then click away.
+
+A real folder is saved with the layout, the same as a file or a zip.
+Close the folder's window before you switch, or Windows can refuse to move it.
+
+A bad layout name, or a remove that cannot be done, shows a message. The screen stays as it was.
+
+Parking Bin
+-----------
+Parking Bin sits on every layout. It cannot be removed. The next layout change puts it back.
+Drop a shortcut, file, or folder into it. The item is stored in this folder's Parked directory. It is not deleted.
+If that same name is already in Parked, Windows asks you to replace it. Replace keeps one copy.
+Dragging a layout's icon into the bin and then switching takes it off that layout. The copy in Parked remains.
+
+Each layout also has its own bin, named for that layout, such as Daily Bin.
+Items dropped there stay with that layout only. They are not in the shared Parking Bin.
+Removing the layout takes that bin with it.
+If the same name is already in that layout's bin, choose Replace so only one copy is kept.
+
+Removing a shortcut from a layout
+---------------------------------
+Open that layout, delete the icon from the screen, then click a different layout button.
+It is taken off that layout.
+
+The same filename may exist in two layout folders. They stay two files.
+Opening a layout shows that layout's copy and sends the other copy home. Neither file is written over the other.
+
+Icon positions
+--------------
+Positions are saved when you leave a layout, and put back when you return.
+Arrange the layout, then click a different layout. That arrangement is the one that returns.
+
+Screens
+-------
+On one screen, the icons stay on that screen.
+With more than one screen, the icons stay on the main display.
+Win+P keeps each icon in the same relative spot when the main display changes.
+To keep the icons on a 1080p desk monitor while another screen is the main display,
+put the single word desk in icon-home.txt beside this file.
+The layout buttons move with the other icons.
+Watch-Screens.vbs starts with Windows after Install, and moves the icons a few seconds after the screens change.
+Opening a layout does the same scale.
+A drag is remembered once it has been sitting for a couple of seconds.
+After Win+P, give the icons a moment to settle before dragging again.
+
+Reset positions
+---------------
+The Reset positions folder is inside Settings and Configs.
+Those shortcuts are not placed on the screen, so a click or a key on the desktop cannot hit them.
+Reset one layout, or Reset all layouts. Reset all layouts also lines the icons up from the top of the main screen.
+A new layout gets its own Reset shortcut in that folder. Reset all layouts covers every layout.
+
+Adding or removing a whole layout
+---------------------------------
+On Settings and Configs, use Add layout or Remove layout.
+Or double-click those scripts in this folder.
+Clear and Settings and Configs cannot be removed.
+Remove layout shows the layouts you have. Its shortcuts move into Parked, under a folder with that layout's name.
+New layouts are added to pages.psd1. That file is the list. Do not renumber the buttons by hand.
+
+Wallpaper
+---------
+Drop the picture in the layout folder, not the icons folder.
+wallpaper.png (or .jpg, .jpeg, .bmp) is the same picture on every screen.
+wallpaper-1.png is screen 1. wallpaper-2.png is screen 2.
+A numbered file wins for that screen. A screen with no file is left alone.
+A layout with no wallpaper file does not change the background.
+The picture is applied the next time that layout is opened. It is not an icon.
+Screen 1 starts as the main display. Screen 2 is the other screen.
+Flip screens, on the Settings and Configs layout, swaps screen 1 and screen 2.
+Flip screens again puts them back.
+If this layout has no picture, Flip screens says so and leaves the background as it is.
+That pair is stored in screen-flip.txt beside this file.
+Windows keeps its own display numbers. Flip screens does not change those.
+
+Icons
+-----
+Layout-button pictures live in the icons folder beside this file.
+Each button has two files. clear-off.ico is the plain one. clear-on.ico is the filled one with the bar.
+A new layout gets a letter icon of its own. Replace those two files with real .ico pictures to keep the highlight.
+Make Icon, on the Settings and Configs layout, turns a png, jpg, or bmp into a 256x256 .ico in this folder.
+Icon folder, on that same layout, opens this folder.
+Changing the icon from a button's Properties window keeps that one picture and turns the highlight off.
+
+Renaming a layout button
+------------------------
+Rename a layout button on the screen, then click a different layout button.
+The layout is renamed, and the shortcuts inside it come along. You do not empty the layout first.
+Clear and Settings and Configs can get a new caption. They stay those layouts, and they still cannot be removed.
+Do not rename a layout onto a name another layout already uses.

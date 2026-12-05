@@ -1,0 +1,8 @@
+Desk Switch
+1. Unzip the download and double-click Install. On a new PC it creates Desk Switch Main Install in your user folder and sets that up. The downloaded copy can be deleted. Leave the installed folder.
+2. On Settings and Configs, open Start here or About. Add layout is there too. Name one.
+3. Put shortcuts on the desktop. Drag a shortcut, not a program.
+4. Click a different layout button. That saves them. Or drop a shortcut on another layout's button to move it there.
+5. Double-click Uninstall in this folder to take it off this PC. Shortcuts that Install put in Parking come back.
+6. To update, unzip the new copy somewhere else and double-click Update. That points the layout buttons at the installed folder. Leave that folder. If you deleted it, double-click Install in the new copy.
+Clear does not save shortcuts. Saved layouts stay in the installed folder.

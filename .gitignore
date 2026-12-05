@@ -1,0 +1,40 @@
+# Runtime state and saved layouts — do not publish
+positions/
+launch/
+Parked/
+active-page.txt
+screen-snapshot.txt
+screen-owned.txt
+screen-flip.txt
+icon-home.txt
+original-wallpaper.txt
+original-gathered.txt
+original-parked.txt
+save-explained.txt
+panel-welcome-seen.txt
+size-dirty.txt
+save-note.txt
+restore-failed.txt
+original-grid.txt
+switch.log
+desktop.ini
+Thumbs.db
+*.lnk
+
+# User-added layout folders and leftovers from local testing
+Daily/
+Games/
+Gaming/
+Launchers/
+TestBed/
+Testbed/
+
+# Per-layout wallpapers (drop these in a layout folder at runtime)
+wallpaper.png
+wallpaper.jpg
+wallpaper.jpeg
+wallpaper.bmp
+wallpaper-*.png
+wallpaper-*.jpg
+wallpaper-*.jpeg
+wallpaper-*.bmp
