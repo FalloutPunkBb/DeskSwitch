@@ -1905,7 +1905,7 @@ function End-PlaceHold {
 }
 
 function Watch-Displays {
-    $watchMutex = New-Object System.Threading.Mutex($false, 'Local\AtomicRigDeskSwitchWatch')
+    $watchMutex = New-Object System.Threading.Mutex($false, 'Local\DeskSwitchWatch')
     $ownsWatch = $false
     try { $ownsWatch = $watchMutex.WaitOne(0) }
     catch [System.Threading.AbandonedMutexException] { $ownsWatch = $true }
@@ -1914,7 +1914,7 @@ function Watch-Displays {
         $watchMutex.Dispose()
         return
     }
-    $switchMutex = New-Object System.Threading.Mutex($false, 'Local\AtomicRigDeskSwitch')
+    $switchMutex = New-Object System.Threading.Mutex($false, 'Local\DeskSwitch')
     $owns = $false
     try {
         try { $owns = $switchMutex.WaitOne(8000) }
@@ -2463,7 +2463,7 @@ if ($PickRemove) {
     $RemovePage = $choice
 }
 
-$mutex = New-Object System.Threading.Mutex($false, 'Local\AtomicRigDeskSwitch')
+$mutex = New-Object System.Threading.Mutex($false, 'Local\DeskSwitch')
 $locked = $false
 $note = ''
 $explain = $false
