@@ -52,4 +52,4 @@ Double-click `Uninstall.vbs` in the installed folder. That removes this copy's l
 
 ## Build
 
-The program in this tree is build **11a** (10j plus an unsaved-icon fix), dated 2026-10-27. `Switch-Desk.ps1` SHA-256 starts with `7FFA3B08`.
+The program in this tree is build **11a** (10j plus an unsaved-icon fix), dated 2026-10-27. `Switch-Desk.ps1` SHA-256 starts with `11544045`.
