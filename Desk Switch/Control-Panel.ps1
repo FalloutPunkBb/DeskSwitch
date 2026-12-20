@@ -42,6 +42,7 @@ function Run-Engine([string[]]$EngineArgs, [string]$Doing) {
         $p = Start-Process powershell.exe -ArgumentList $all -WindowStyle Hidden -PassThru -Wait
         if ($p.ExitCode -eq 0) { $status.Text = "Done: $Doing." }
         elseif ($p.ExitCode -eq 3) { $status.Text = "Desk Switch is still busy finishing a switch (first setup can take a minute). Wait a moment, then click again." }
+        elseif ($p.ExitCode -eq 4) { $status.Text = 'Not saved.' }
         else { $status.Text = "That didn't go through. If a switch was still running, wait a few seconds and try again. Details are in switch.log." }
     }
     catch { $status.Text = "Couldn't start Desk Switch: $($_.Exception.Message)" }
@@ -57,7 +58,7 @@ function Get-Active {
 # ---------- window ----------
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Desk Switch'
-$form.Size = New-Object System.Drawing.Size(560, 520)
+$form.Size = New-Object System.Drawing.Size(560, 556)
 $form.MinimumSize = $form.Size
 $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 10)
@@ -74,7 +75,7 @@ $hint.Location = '18,42'; $hint.Size = '510,22'; $hint.ForeColor = 'DimGray'
 
 $list = New-Object System.Windows.Forms.ListView
 $list.View = 'Details'; $list.FullRowSelect = $true; $list.MultiSelect = $false; $list.HideSelection = $false
-$list.Location = '16,68'; $list.Size = '370,300'; $list.Anchor = 'Top,Left,Bottom,Right'
+$list.Location = '16,68'; $list.Size = '370,336'; $list.Anchor = 'Top,Left,Bottom,Right'
 [void]$list.Columns.Add('Layout', 170)
 [void]$list.Columns.Add('Hotkey', 100)
 [void]$list.Columns.Add('', 90)
@@ -124,9 +125,10 @@ $bAdd    = New-Btn 'Add layout...' 108 'Make a new layout with the next Ctrl+Alt
 $bRemove = New-Btn 'Remove'        148 'Remove the selected layout. Clear and Settings and Configs cannot be removed.'
 $bReset  = New-Btn 'Sort A-Z'      188 'Line up the selected layout''s icons in alphabetical order, top to bottom. Shortcuts are kept; only their spots change.'
 $bSnap   = New-Btn 'Snap to grid'  224 'Keep icons where you put them, just straighten each one into the nearest grid spot. Works on the layout that is on screen.'
-$bFlip   = New-Btn 'Swap screens'  264 'Swap which screen Desk Switch calls 1 and 2. Windows'' own numbers are not changed.'
-$bFix    = New-Btn 'Fix buttons'   300 'Put missing or broken layout buttons back on the desktop.'
-$bPark   = New-Btn 'Open Parking'  336 'Open the Parked folder, where Parking Bin keeps things.'
+$bSave   = New-Btn 'Save current page' 260 'Save icon positions for the layout on screen right now, for this screen setup. Switching layouts still saves too; this is the peace-of-mind save (handy with Free placement on).'
+$bFlip   = New-Btn 'Swap screens'  300 'Swap which screen Desk Switch calls 1 and 2. Windows'' own numbers are not changed.'
+$bFix    = New-Btn 'Fix buttons'   336 'Put missing or broken layout buttons back on the desktop.'
+$bPark   = New-Btn 'Open Parking'  372 'Open the Parked folder, where Parking Bin keeps things.'
 
 function Update-Buttons {
     $s = Selected
@@ -134,21 +136,22 @@ function Update-Buttons {
     $bReset.Enabled = [bool]$s -and $s.Name -ne 'Clear'
     $act = Get-Active
     $bSnap.Enabled = [bool]$act -and $act -ne 'Clear'   # greyed only when Clear is really on screen
+    $bSave.Enabled = [bool]$act
     $bRemove.Enabled = [bool]$s -and -not $s.Fixed
 }
 
 # bottom row
 $bHelp = New-Object System.Windows.Forms.Button
-$bHelp.Text = 'How it works'; $bHelp.Location = '16,380'; $bHelp.Size = '120,30'; $bHelp.Anchor = 'Bottom,Left'
+$bHelp.Text = 'How it works'; $bHelp.Location = '16,416'; $bHelp.Size = '120,30'; $bHelp.Anchor = 'Bottom,Left'
 $bLog = New-Object System.Windows.Forms.Button
-$bLog.Text = 'Open log'; $bLog.Location = '142,380'; $bLog.Size = '90,30'; $bLog.Anchor = 'Bottom,Left'
+$bLog.Text = 'Open log'; $bLog.Location = '142,416'; $bLog.Size = '90,30'; $bLog.Anchor = 'Bottom,Left'
 $bAll = New-Object System.Windows.Forms.Button
-$bAll.Text = 'Reset all layouts...'; $bAll.Location = '238,380'; $bAll.Size = '148,30'; $bAll.Anchor = 'Bottom,Left'
+$bAll.Text = 'Reset all layouts...'; $bAll.Location = '238,416'; $bAll.Size = '148,30'; $bAll.Anchor = 'Bottom,Left'
 $bAll.ForeColor = 'Firebrick'
 $tips.SetToolTip($bAll, 'Reset icon spots and button spots on every layout. Shortcuts are kept.')
 
 $status = New-Object System.Windows.Forms.Label
-$status.Text = 'Ready.'; $status.Location = '16,424'; $status.Size = '514,40'; $status.Anchor = 'Bottom,Left,Right'
+$status.Text = 'Ready.'; $status.Location = '16,460'; $status.Size = '514,40'; $status.Anchor = 'Bottom,Left,Right'
 $status.ForeColor = 'DimGray'
 
 # 10-10e: Free placement = Windows' "Align icons to grid" turned OFF for the desktop.
@@ -156,10 +159,13 @@ $status.ForeColor = 'DimGray'
 . (Join-Path $Root 'Desk-Grid.ps1')
 $chkFree = New-Object System.Windows.Forms.CheckBox
 $chkFree.Text = 'Free placement (icons can go anywhere; Snap to grid tidies up)'
-$chkFree.Location = '18,412'; $chkFree.Size = '512,22'; $chkFree.Anchor = 'Bottom,Left'
+$chkFree.Location = '18,448'; $chkFree.Size = '512,22'; $chkFree.Anchor = 'Bottom,Left'
 $tips.SetToolTip($chkFree, 'On: Windows'' "Align icons to grid" is off, so icons stay exactly where you drop them. Off: Windows snaps icons to its grid (saved off-grid spots get snapped).')
-$status.Location = '16,438'; $status.Size = '514,34'
+$status.Location = '16,474'; $status.Size = '514,34'
 $form.Height = $form.Height + 16; $form.MinimumSize = $form.Size
+# 12b: room for about 4 lines, so a status plus a multi-sentence save note is not cut off.
+$status.Size = '514,68'
+$form.Height = $form.Height + 34; $form.MinimumSize = $form.Size
 
 function Sync-FreeBox {
     $state = try { Get-DeskAlign } catch { Write-GridLog "GRID panel-read failed: $($_.Exception.Message)"; 'unknown' }
@@ -199,6 +205,10 @@ How Desk Switch works
 3. To move a shortcut to another layout, drop it on that layout's button.
 4. Clear never keeps shortcuts. Settings and Configs holds the tools.
 5. Hotkeys: Ctrl+Alt+1, Ctrl+Alt+2, and so on, in the order shown here.
+
+Each screen setup (desk + TV, TV only) keeps its own icon spots. The first visit on a
+new setup borrows your other setup's layout; switch layouts or press Save current page
+to keep it. Save current page saves the layout on screen any time.
 
 If icons land in odd spots, select the layout and press Sort A-Z (alphabetical)
 or Snap to grid (keeps your arrangement, just straightens it).
@@ -240,6 +250,12 @@ $bReset.Add_Click({
 $bSnap.Add_Click({
     $act = Get-Active; if (-not $act -or $act -eq 'Clear') { return }
     Run-Engine @('-SnapPage', "`"$act`"") "Snapping $act to the grid"
+})
+
+# 12a: manual save of the layout on screen, for the current screen setup.
+$bSave.Add_Click({
+    $act = Get-Active; if (-not $act) { return }
+    Run-Engine @('-SaveCurrent') "Saving $act"
 })
 
 $bAll.Add_Click({

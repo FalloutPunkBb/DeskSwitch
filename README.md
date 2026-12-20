@@ -52,4 +52,22 @@ Double-click `Uninstall.vbs` in the installed folder. That removes this copy's l
 
 ## Build
 
-The program in this tree is build **11a** (10j plus an unsaved-icon fix), dated 2026-10-27. `Switch-Desk.ps1` SHA-256 starts with `11544045`.
+## Screens
+
+Each screen setup keeps its own icon spots. A screen setup is the set of screens that are on, with their resolution, scaling and which one is the main display. For example, desk + TV extended, desk only, and TV only are three setups. When you switch setups with Win+P or by unplugging a screen, the watcher waits until the new setup has held steady for a couple of seconds, then puts back the spots saved for that setup.
+
+The first time you use a setup, there are no saved spots yet. Desk Switch borrows the layout from a setup you already arranged, preferring one that uses the same home screen, and maps it onto the new setup. Icons that were on a screen that is now off go into free grid spots. If there is no free spot, they stay where Windows put them, and the Control Panel says how many didn't fit. Arrange them, then switch layouts or press **Save current page** in the Control Panel to keep the new arrangement.
+
+By default the icons' home screen is the main display. To keep them on one particular monitor, put that monitor's hardware ID in `icon-home.txt` next to the program. The older value `desk` still works.
+
+Resetting positions, or Reset all layouts, only clears the spots for the screen setup you are on. Spots saved for other setups stay.
+
+## Known limits
+
+- Tested only on the author's own two-monitor desk (one 1080p desk monitor and one TV, both at 100% scaling), on Windows with PowerShell 5.1.
+- Laptops, docks, and other display scaling (such as 125% or 150%) have not been tested yet.
+
+## Build
+
+The program in this tree is build **12b** (12a, per-screen-setup layouts, plus fixes for borrowing layouts and for layout-button spots), dated 2026-12-19. `Switch-Desk.ps1` SHA-256 starts with `be042bde`.
+

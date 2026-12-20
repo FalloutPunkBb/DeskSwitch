@@ -1,8 +1,9 @@
-﻿# build 11a (10j + unsaved-icon fix), 2026-10-27
+﻿# build 12b (12a + same-home fallback and layout-button fixes), 2026-12-19
 # Swaps the shortcuts on the on-screen desktop.
 # Pages are folders next to this script, listed in pages.psd1.
 # The screen path comes from Windows, so this folder can move with the user.
 # Icon spots stay on the desk monitor while it is connected.
+# 12a: each screen setup (active monitors) keeps its own spots in positions\<setup>\.
 
 param(
     [string]$Profile,
@@ -19,7 +20,9 @@ param(
     [switch]$RepairButtons,
     [switch]$RestoreActive,
     [string]$TakePage,
-    [string]$TakeList
+    [string]$TakeList,
+    [switch]$SaveCurrent,
+    [switch]$ShowProfile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,6 +44,7 @@ $script:GatherNote = ''
 $SkipFileNames = @('desktop.ini', 'thumbs.db', 'ABOUT.txt')
 
 function Write-Log([string]$Message) {
+    if ($script:ReadOnly) { return }
     $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
     Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
 }
@@ -1009,8 +1013,21 @@ function Show-Desktop($Pages, [string]$ActivePage, [string]$FromPage) {
         Remove-Exact $_.FullName
     }
 
-    # Scale onto the current main display before the leaving page is saved.
-    Sync-Placement
+    # 12a: if the screen setup changed and the watcher hasn't put things back yet, bring
+    # the layout buttons over first. The leaving page is not saved then (Save-PageSpots
+    # skips it), because its icons are still where Windows dropped them.
+    $frameNow = Get-IconFrame
+    $laidNow = Get-LaidOutProfile
+    if ($frameNow -and $frameNow.Aligned -and $laidNow -and $laidNow -ne $frameNow.Key) {
+        try { Restore-NavSpots $laidNow $frameNow $nav } catch { Write-Log "NAV-FAIL $($_.Exception.Message)" }
+        Clear-SizeDirty
+        Set-ScreenChanged
+        Write-Log "SWITCH profile $laidNow -> $($frameNow.Key)"
+    }
+    else {
+        # Scale onto the current main display before the leaving page is saved.
+        Sync-Placement
+    }
     if ($FromPage -and $FromPage -ne $ActivePage) {
         Save-PageSpots $FromPage $nav
     }
@@ -1070,8 +1087,11 @@ function Show-Desktop($Pages, [string]$ActivePage, [string]$FromPage) {
     Update-Screen
     # AXION: wait for Explorer to list every icon instead of a blind 400 ms.
     Wait-DeskIcons @(Get-PageFiles $ActivePage | ForEach-Object { Get-DesktopLabel $_.Name })
-    $spotFile = Join-Path (Join-Path $Root 'positions') ($ActivePage + '.txt')
-    if (Test-Path -LiteralPath $spotFile) {
+    # 12a: from here the desktop is laid out for the current screen setup.
+    $frameNow = Get-IconFrame
+    if ($frameNow -and $frameNow.Aligned) { Set-LaidOutProfile $frameNow.Key }
+    $spotSource = Resolve-SpotSource $ActivePage $frameNow
+    if ($spotSource -and $spotSource.Saved -and $spotSource.Saved.Spots.Count -gt 0) {
         Restore-PageSpots $ActivePage $nav
     }
     else {
@@ -1241,14 +1261,24 @@ $SaveNoteFile = Join-Path $Root 'save-note.txt'
 # the file stays and that page is not saved until a clean restore, Sort A-Z or Snap.
 $RestoreFailFile = Join-Path $Root 'restore-failed.txt'
 
-function Get-SavedWork([string]$Page) {
-    $path = Join-Path (Join-Path $Root 'positions') ($Page + '.txt')
+function Get-SavedWork([string]$Page, [string]$Key) {
+    # 12a: only this screen setup's own file counts. The old root files are never a size reference.
+    if (-not $Key) {
+        $f = Get-IconFrame
+        if (-not $f) { return $null }
+        $Key = $f.Key
+    }
+    $path = Get-SpotPath $Page $Key
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     foreach ($line in [System.IO.File]::ReadAllLines($path)) {
         if (-not $line) { continue }
         if ($line.StartsWith('# work')) {
             $p = $line -split "`t"
-            if ($p.Count -ge 5) { return @{ X = [int]$p[1]; Y = [int]$p[2]; W = [int]$p[3]; H = [int]$p[4] } }
+            try {
+                if ($p.Count -ge 6) { return @{ X = [int]$p[2]; Y = [int]$p[3]; W = [int]$p[4]; H = [int]$p[5] } }
+                if ($p.Count -ge 5) { return @{ X = [int]$p[1]; Y = [int]$p[2]; W = [int]$p[3]; H = [int]$p[4] } }
+            }
+            catch { return $null }
             return $null
         }
         if (-not $line.StartsWith('#')) { return $null }
@@ -1281,20 +1311,37 @@ function Clear-SaveNote([string]$Page) {
     if ($Page -and (Test-Path -LiteralPath $SaveNoteFile)) { try { if (([System.IO.File]::ReadAllText($SaveNoteFile)).Contains("($Page)")) { Remove-Item -LiteralPath $SaveNoteFile -Force -ErrorAction SilentlyContinue } } catch { } }
 }
 
-function Save-PageSpots([string]$Page, $NavNames, [switch]$Force) {
-    $dir = Join-Path $Root 'positions'
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
-    if (-not $Force) {
-        # Runs on every save, whatever the dirty flag says.
-        $had = Get-SavedWork $Page
-        if ($had) {
-            $now = Get-IconFrame
-            if (-not $now -or -not $now.Aligned -or -not (Test-SameWork $had $now)) {
-                $nowText = if ($now) { "$($now.W)x$($now.H)" } else { '?' }
-                Write-Log "SPOTS-SKIP-SIZE $Page saved=$($had.W)x$($had.H) now=$nowText"
-                Set-SaveNote "Screen size changed, layout not saved ($Page)."
-                return
-            }
+function Save-PageSpots([string]$Page, $NavNames, [switch]$Force, [switch]$Manual) {
+    # 12a: saves go to positions\<screen setup>\<Page>.txt. The old positions\<Page>.txt
+    # files are never written again; they are only read as a first-visit fallback.
+    # -Manual is the Control Panel's Save current page: it skips the cooldown and the
+    # size checks, but never saves mid-switch or an empty desktop.
+    $script:SaveOk = $false
+    $frame = Get-IconFrame
+    if (-not $frame -or -not $frame.Aligned) {
+        $listText = if ($frame) { $frame.List } else { '?' }
+        Write-Log "SPOTS-SKIP-MIDSWITCH $Page list=$listText"
+        Set-SaveNote "Screens are still changing, layout not saved ($Page). Wait a few seconds and try again."
+        return
+    }
+    $laid = Get-LaidOutProfile
+    if ($laid -and $laid -ne $frame.Key) {
+        Write-Log "SPOTS-SKIP-PROFILE $Page laid=$laid now=$($frame.Key)"
+        Set-SaveNote "Screens just changed and the layout hasn't been put back yet, so it was not saved ($Page). Wait a few seconds, then try again."
+        return
+    }
+    if (-not $Force -and -not $Manual) {
+        $age = Get-ScreenChangeAge
+        if ($age -lt $SaveCooldownSec) {
+            Write-Log "SPOTS-SKIP-COOLDOWN $Page $([int]$age)s"
+            Set-SaveNote "Screens just changed, layout not saved ($Page). Use Save current page in the Control Panel to keep it."
+            return
+        }
+        $had = Get-SavedWork $Page $frame.Key
+        if ($had -and -not (Test-SameWork $had $frame)) {
+            Write-Log "SPOTS-SKIP-SIZE $Page saved=$($had.W)x$($had.H) now=$($frame.W)x$($frame.H)"
+            Set-SaveNote "Screen size changed, layout not saved ($Page)."
+            return
         }
         if ((Test-Path -LiteralPath $RestoreFailFile) -and ([System.IO.File]::ReadAllText($RestoreFailFile).Trim() -eq $Page)) {
             Write-Log "SPOTS-SKIP-FAIL $Page (last restore crashed)"
@@ -1309,22 +1356,34 @@ function Save-PageSpots([string]$Page, $NavNames, [switch]$Force) {
     }
     $navLabels = @($NavNames | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) })
     $lines = New-Object System.Collections.Generic.List[string]
-    $frame = Get-IconFrame
-    if ($frame -and $frame.Aligned) { $lines.Add((Format-WorkHeader $frame)) }
+    foreach ($h in (Format-WorkHeaders $frame)) { $lines.Add($h) }
+    $step = Get-IconStep
+    if ($step.X -gt 0 -and $step.Y -gt 0) { $lines.Add("# step`t$($step.X)`t$($step.Y)") }
+    $lines.Add("# profile`t$($frame.Key)")
+    $spotCount = 0
     foreach ($row in (Get-SpotRows)) {
         $parts = $row -split "`t", 4
         if ($parts.Count -lt 4) { continue }
         $label = $parts[3]
+        if (-not $label) { continue }
         if ($navLabels -contains $label) { continue }
-        $lines.Add("$label`t$($parts[1])`t$($parts[2])")
+        $mon = Find-SpotMon ([int]$parts[1]) ([int]$parts[2]) $frame
+        $lines.Add("$label`t$($parts[1])`t$($parts[2])`t$mon")
+        $spotCount++
     }
-    $path = Join-Path $dir ($Page + '.txt')
-    [System.IO.File]::WriteAllLines($path, $lines)
-    $spotCount = @($lines | Where-Object { -not $_.StartsWith('#') }).Count
-    Write-Log "SPOTS-SAVE $Page $spotCount"
-    if ($Force -and (Test-Path -LiteralPath $RestoreFailFile)) { Remove-Item -LiteralPath $RestoreFailFile -Force -ErrorAction SilentlyContinue }
-    if ($Force -and (Get-SizeDirty) -eq $Page) { Clear-SizeDirty; Write-Log "SIZE-CLEAN $Page (forced save)" }
+    if ($spotCount -eq 0) {
+        Write-Log "SPOTS-SKIP-EMPTY $Page"
+        Set-SaveNote "No icons could be read from the desktop, so nothing was saved ($Page)."
+        return
+    }
+    $path = Get-SpotPath $Page $frame.Key -Create
+    Write-SpotFile $path $lines.ToArray()
+    $how = if ($Manual) { ' manual' } elseif ($Force) { ' forced' } else { '' }
+    Write-Log "SPOTS-SAVE $Page $spotCount $($frame.Key)$how"
+    if (($Force -or $Manual) -and (Test-Path -LiteralPath $RestoreFailFile)) { Remove-Item -LiteralPath $RestoreFailFile -Force -ErrorAction SilentlyContinue }
+    if (($Force -or $Manual) -and (Get-SizeDirty) -eq $Page) { Clear-SizeDirty; Write-Log "SIZE-CLEAN $Page (forced save)" }
     Clear-SaveNote $Page
+    $script:SaveOk = $true
 }
 
 function Sort-IconMoves($Moves) {
@@ -1334,41 +1393,51 @@ function Sort-IconMoves($Moves) {
 }
 
 function Restore-PageSpots([string]$Page, $NavNames) {
-    $path = Join-Path (Join-Path $Root 'positions') ($Page + '.txt')
-    if (-not (Test-Path -LiteralPath $path)) { return }
-    $saved = Read-Placement $path
-    if (-not $saved -or $saved.Spots.Count -eq 0) { return }
-    [System.IO.File]::WriteAllText($RestoreFailFile, $Page)
+    # 12a: native file (this screen setup) = saved spots as they are, each kept inside
+    # its own monitor's work area. A borrowed file whose home screen matches this one
+    # (e.g. the 11a root file on the same desk monitor) is used the same way. Otherwise
+    # the newest other setup's file is mapped: Pass 1 puts home-screen icons on the
+    # matching grid cells, Pass 2 puts icons from other screen(s) in free right-hand
+    # cells. Nothing is placed off-screen.
+    $script:LastRestoreMode = 'none'
+    $script:LastRestorePlan = @{}
     $frame = Get-IconFrame
+    $src = Resolve-SpotSource $Page $frame
+    if (-not $src -or -not $src.Saved -or $src.Saved.Spots.Count -eq 0) { return }
+    $saved = $src.Saved
+    $sameHome = $false
+    if (-not $src.Native -and $saved.Work -and $frame -and $frame.Aligned -and (Test-SameWork $saved.Work $frame)) {
+        $sameHome = (-not $saved.Work.Id) -or ($saved.Work.Id -eq $frame.MonId)
+    }
+    $rawOk = $src.Native -or $sameHome
+    [System.IO.File]::WriteAllText($RestoreFailFile, $Page)
     Ensure-Spots
     $navLabels = @($NavNames | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) })
+    $step = Get-IconStep
     $moves = New-Object System.Collections.Generic.List[object]
     $unsaved = New-Object System.Collections.Generic.List[object]
     $navPts = New-Object System.Collections.Generic.List[object]
+    $cross = New-Object System.Collections.Generic.List[object]
     foreach ($row in (Get-SpotRows)) {
         $parts = $row -split "`t", 4
         if ($parts.Count -lt 4) { continue }
         $label = $parts[3]
         if ($navLabels -contains $label) { $navPts.Add([pscustomobject]@{ X = [int]$parts[1]; Y = [int]$parts[2] }); continue }
         if (-not $saved.Spots.ContainsKey($label)) { $unsaved.Add([pscustomobject]@{ Label = $label; Index = [int]$parts[0] }); continue }
-        $src = $saved.Spots[$label]
-        $pt = $src
-        if ($saved.Work -and $frame -and $frame.Aligned) {
-            $pt = Convert-Spot $src.X $src.Y $saved.Work $frame
+        $spot = $saved.Spots[$label]
+        if ($rawOk -and ($src.Native -or (Test-SpotOnActive $spot $saved $frame))) {
+            # Raw ListView spots (one coordinate space at the main screen's DPI); no per-monitor DPI math.
+            $pt = Clamp-SpotToMon $spot $frame $step
+            $moves.Add([pscustomobject]@{ Label = $label; Index = [int]$parts[0]; X = [int]$pt.X; Y = [int]$pt.Y })
         }
-        $moves.Add([pscustomobject]@{ Label = $label; Index = [int]$parts[0]; X = $pt.X; Y = $pt.Y })
+        else {
+            $cross.Add([pscustomobject]@{ Label = $label; Index = [int]$parts[0]; Src = $spot })
+        }
     }
-    # GLITCH: two passes. An icon shared across pages (Recycle Bin) can still sit
-    # in another icon's saved cell; grid snap then bumps that icon a row down.
-    # Pass 1 frees the cells. Then icons with no saved spot (often Recycle Bin)
-    # go to free grid cells, with every saved target counted as taken, so they
-    # can't sit on a saved cell. Pass 2 puts any bumped icons where they belong.
-    # 10-10e: with Align to grid off, Windows no longer separates icons, so two
-    # saved targets (or a target on a nav button) closer than half a spacing in
-    # both x and y would overlap. The later one becomes an unsaved icon and goes
-    # to the next free slot instead.
-    $step = Get-IconStep
-    if ($step.X -gt 0 -and $step.Y -gt 0) {
+    if ($rawOk -and $step.X -gt 0 -and $step.Y -gt 0) {
+        # GLITCH: two passes. An icon shared across pages (Recycle Bin) can still sit
+        # in another icon's saved cell; grid snap then bumps that icon a row down.
+        # 10-10e: two saved targets closer than half a spacing become one unsaved icon.
         $claimed = New-Object System.Collections.Generic.List[object]
         foreach ($p in $navPts) { $claimed.Add($p) }
         $kept = New-Object System.Collections.Generic.List[object]
@@ -1382,16 +1451,45 @@ function Restore-PageSpots([string]$Page, $NavNames) {
         }
         $moves = $kept
     }
+    $pass2 = 0
+    $overflow = New-Object System.Collections.Generic.List[string]
+    $gridOk = ($frame -and $frame.Aligned -and $step.X -gt 0 -and $step.Y -gt 0)
+    if ($cross.Count -gt 0) {
+        if ($gridOk) {
+            $map = Map-CrossProfile $saved $cross.ToArray() $frame $step ($navPts.ToArray() + $moves.ToArray())
+            foreach ($m in $map.Moves) { $moves.Add($m) }
+            foreach ($o in $map.Overflow) { $overflow.Add($o) }
+            $pass2 = [int]$map.Pass2
+            Write-Log "SPOTS-FALLBACK $Page from=$($src.From) to=$($frame.Key) pass1=$($map.Pass1) pass2=$pass2 overflow=$($map.Overflow.Count)"
+        }
+        else {
+            foreach ($cx in $cross) { $unsaved.Add([pscustomobject]@{ Label = $cx.Label; Index = $cx.Index }) }
+            Write-Log "SPOTS-FALLBACK $Page from=$($src.From) no-grid"
+        }
+    }
     $sortedMoves = Sort-IconMoves $moves
     foreach ($move in $sortedMoves) { [DeskSpots]::Move($move.Index, $move.X, $move.Y) }
-    # Icons added since the page was last saved used to be skipped, so Windows
-    # dropped them wherever. The next Save-PageSpots records where they land.
     # 11a: @() on a List[object] throws "Argument types do not match" in this PowerShell 5.1 build. ToArray() avoids it.
     $skipped = @()
+    $script:FreeOverflow = 0
     if ($unsaved.Count -gt 0 -and $frame) { $skipped = @(Place-InFreeCells $unsaved ($moves.ToArray() + $navPts.ToArray()) $frame) }
     foreach ($move in $sortedMoves) { [DeskSpots]::Move($move.Index, $move.X, $move.Y) }
-    Write-Log "SPOTS-RESTORE $Page new=$($unsaved.Count)"
-    if ($skipped.Count -gt 0) { Set-SaveNote "$($skipped.Count) icon(s) could not be placed and were left where Windows put them ($Page): $($skipped -join ', ')" } else { Clear-SaveNote $Page }
+    $plan = @{}
+    foreach ($move in $sortedMoves) { $plan[[string]$move.Label] = @{ X = [int]$move.X; Y = [int]$move.Y } }
+    $script:LastRestorePlan = $plan
+    $mode = if ($src.Native) { 'native' } elseif ($sameHome) { 'migrated' } else { 'fallback' }
+    $script:LastRestoreMode = $mode
+    Write-Log "SPOTS-RESTORE $Page new=$($unsaved.Count) mode=$mode from=$($src.From)"
+    $notes = New-Object System.Collections.Generic.List[string]
+    if ($skipped.Count -gt 0) { $notes.Add("$($skipped.Count) icon(s) could not be placed and were left where Windows put them ($Page): $($skipped -join ', ')") }
+    $overTotal = $overflow.Count + [int]$script:FreeOverflow
+    if ($overTotal -gt 0) {
+        Write-Log "SPOTS-OVERFLOW $Page $overTotal"
+        $notes.Add("$overTotal icon(s) didn't fit on this screen and were left where Windows put them ($Page).")
+    }
+    if ($pass2 -gt 0) { $notes.Add("$pass2 icon(s) from the other screen were put in the right-hand columns ($Page). Arrange them, then switch layouts or press Save current page.") }
+    elseif ($mode -eq 'fallback') { $notes.Add("First visit on this screen setup: icons were mapped from your other setup ($Page). Switch layouts or press Save current page to keep it.") }
+    if ($notes.Count -gt 0) { Set-SaveNote ($notes -join '  ') } else { Clear-SaveNote $Page }
     Remove-Item -LiteralPath $RestoreFailFile -Force -ErrorAction SilentlyContinue
 }
 
@@ -1406,6 +1504,7 @@ function Test-SpotTaken([int]$X, [int]$Y, $Points, $Step) {
 }
 
 function Place-InFreeCells($Items, $Taken, $Frame) {
+    $script:FreeOverflow = 0
     $step = Get-IconStep
     if ($step.X -le 0 -or $step.Y -le 0) { return }
     $ox = Get-GridOrigin $Frame.X $step.X @($Taken | ForEach-Object { [int]$_.X })
@@ -1438,7 +1537,10 @@ function Place-InFreeCells($Items, $Taken, $Frame) {
         }
         $x += $sx
     }
-    if ($n -lt $queue.Count) { Write-Log "SPOTS-FULL $($queue.Count - $n) left where Windows put them" }
+    if ($n -lt $queue.Count) {
+        $script:FreeOverflow = $queue.Count - $n
+        Write-Log "SPOTS-FULL $($queue.Count - $n) left where Windows put them"
+    }
     return $skippedNames.ToArray()
 }
 
@@ -1625,33 +1727,694 @@ function Get-IconHome {
 }
 
 function Get-IconFrame {
+    # 12a: the icon home is an active monitor picked by hardware ID (icon-home.txt /
+    # icon-home-id.txt), not by size. Every frame also carries the screen setup key.
     $primary = Get-PrimaryFrame
-    if (-not $primary -or (Get-IconHome) -ne 'desk' -or -not $primary.Mons) { return $primary }
-    $desk = $null
-    foreach ($part in ($primary.Mons -split '\|')) {
-        $p = $part -split ','
-        if ($p.Count -lt 7) { continue }
-        $w = [int]$p[2]
-        $dpi = [int]$p[4]
-        if ($w -ge 1800 -and $w -le 2000 -and $dpi -le 120) {
-            $desk = $p
-            break
-        }
+    if (-not $primary) { return $null }
+    $topo = $null
+    try { $topo = Get-Topology }
+    catch {
+        if (-not $script:topoFailLogged) { Write-Log "TOPO-FAIL $($_.Exception.Message)"; $script:topoFailLogged = $true }
     }
-    if (-not $desk) { return $primary }
+    if (-not $topo -or @($topo.Mons).Count -eq 0) {
+        $primary.Key = '0_UNKNOWN'
+        $primary.MonId = 'UNKNOWN'
+        $primary.Topo = $null
+        return $primary
+    }
+    $homeMon = Get-IconHomeMon $topo
     return @{
-        X = [int]$desk[0]
-        Y = [int]$desk[1]
-        W = [int]$desk[2]
-        H = [int]$desk[3]
+        X = [int]$homeMon.Work.X
+        Y = [int]$homeMon.Work.Y
+        W = [int]$homeMon.Work.W
+        H = [int]$homeMon.Work.H
         Aligned = $primary.Aligned
-        Dpi = [int]$desk[4]
+        Dpi = [int]$homeMon.Dpi
         Screens = $primary.Screens
         List = $primary.List
         Virt = $primary.Virt
-        Device = $desk[6]
+        Device = $homeMon.Dev
         Mons = $primary.Mons
+        MonId = $homeMon.Id
+        Key = $topo.Key
+        Topo = $topo
     }
+}
+
+# ---------- 12a: screen setups (profiles) ----------
+# A screen setup is the set of ACTIVE monitors: count, hardware ID, full size,
+# scale and which one is main, in left-to-right order. Each setup keeps its own
+# positions\<setup>\ folder. The work area is not in the key; it is in the file header.
+$SaveCooldownSec = 15
+$ProfileFile = Join-Path $Root 'screen-profile.txt'
+$ScreenChangedFile = Join-Path $Root 'screen-changed.txt'
+
+function Ensure-DeskTopo {
+    if ('DeskTopo' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class DeskTopo {
+    delegate bool MonProc(IntPtr hMon, IntPtr hdc, ref RECT rc, IntPtr data);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int L, T, R, B; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct MONITORINFOEX {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string szDevice;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DISPLAY_DEVICE {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonProc proc, IntPtr data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr h, ref MONITORINFOEX mi);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevices(string dev, uint i, ref DISPLAY_DEVICE dd, uint flags);
+    [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr h, int type, out uint dx, out uint dy);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string c, string w);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr p, IntPtr c, string cls, string w);
+
+    static MonProc _keep;
+    static StringBuilder _sb;
+
+    // One line per ACTIVE monitor (EnumDisplayMonitors only lists active ones):
+    // device|primary|x,y,w,h|workX,workY,workW,workH|dpi|monitor device ID
+    public static string List() {
+        _sb = new StringBuilder();
+        _keep = OnMonitor;
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, _keep, IntPtr.Zero);
+        POINT o = new POINT();
+        IntPtr list = FindList();
+        if (list != IntPtr.Zero) ClientToScreen(list, ref o);
+        return "origin=" + o.X + "," + o.Y + "," + (list != IntPtr.Zero ? "1" : "0") + "\n" + _sb.ToString();
+    }
+
+    static bool OnMonitor(IntPtr h, IntPtr hdc, ref RECT rc, IntPtr data) {
+        MONITORINFOEX mi = new MONITORINFOEX();
+        mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+        if (!GetMonitorInfo(h, ref mi)) return true;
+        uint dx = 96, dy = 96;
+        if (GetDpiForMonitor(h, 0, out dx, out dy) != 0) dx = 96;
+        string id = "";
+        for (uint i = 0; i < 8; i++) {
+            DISPLAY_DEVICE dd = new DISPLAY_DEVICE();
+            dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+            if (!EnumDisplayDevices(mi.szDevice, i, ref dd, 1)) break;
+            if (dd.DeviceID == null || dd.DeviceID.Length == 0) continue;
+            if ((dd.StateFlags & 1) != 0) { id = dd.DeviceID; break; }
+            if (id.Length == 0) id = dd.DeviceID;
+        }
+        _sb.Append(mi.szDevice).Append('|')
+           .Append((mi.dwFlags & 1) != 0 ? "1" : "0").Append('|')
+           .Append(mi.rcMonitor.L).Append(',').Append(mi.rcMonitor.T).Append(',')
+           .Append(mi.rcMonitor.R - mi.rcMonitor.L).Append(',').Append(mi.rcMonitor.B - mi.rcMonitor.T).Append('|')
+           .Append(mi.rcWork.L).Append(',').Append(mi.rcWork.T).Append(',')
+           .Append(mi.rcWork.R - mi.rcWork.L).Append(',').Append(mi.rcWork.B - mi.rcWork.T).Append('|')
+           .Append((int)dx).Append('|')
+           .Append(id.Replace("|", "")).Append('\n');
+        return true;
+    }
+
+    static IntPtr FindList() {
+        IntPtr prog = FindWindow("Progman", null);
+        IntPtr list = ListFrom(prog);
+        if (list != IntPtr.Zero) return list;
+        IntPtr worker = IntPtr.Zero;
+        while ((worker = FindWindowEx(IntPtr.Zero, worker, "WorkerW", null)) != IntPtr.Zero) {
+            list = ListFrom(worker);
+            if (list != IntPtr.Zero) return list;
+        }
+        return IntPtr.Zero;
+    }
+
+    static IntPtr ListFrom(IntPtr parent) {
+        IntPtr def = FindWindowEx(parent, IntPtr.Zero, "SHELLDLL_DefView", null);
+        return FindWindowEx(def, IntPtr.Zero, "SysListView32", null);
+    }
+}
+'@
+}
+
+# MONITOR\DEL1234\{...} or \\?\DISPLAY#DEL1234#... -> DEL1234. Empty -> UNKNOWN.
+function Get-MonitorId([string]$Raw) {
+    if ($Raw -and $Raw -match '(?:DISPLAY#|MONITOR\\)([^#\\]+)') {
+        $id = $Matches[1].ToUpperInvariant() -replace '[^A-Z0-9]', ''
+        if ($id) { return $id }
+    }
+    return 'UNKNOWN'
+}
+
+function Get-Topology {
+    Enable-DeskDpi
+    Ensure-DeskTopo
+    $text = [DeskTopo]::List()
+    [int]$ox = 0; [int]$oy = 0
+    $mons = New-Object System.Collections.Generic.List[object]
+    foreach ($line in ($text -split "`n")) {
+        $line = $line.Trim()
+        if (-not $line) { continue }
+        if ($line.StartsWith('origin=')) {
+            $o = $line.Substring(7).Split(',')
+            $ox = [int]$o[0]; $oy = [int]$o[1]
+            continue
+        }
+        $p = $line.Split('|')
+        if ($p.Count -lt 6) { continue }
+        $b = $p[2].Split(',')
+        $w = $p[3].Split(',')
+        [int]$dpi = [int]$p[4]
+        if ($dpi -le 0) { $dpi = 96 }
+        $mons.Add([pscustomobject]@{
+            Dev = $p[0]
+            Primary = ($p[1] -eq '1')
+            Raw = $p[5]
+            Id = (Get-MonitorId $p[5])
+            Dpi = $dpi
+            Scale = [int][Math]::Round($dpi * 100 / 96.0)
+            PB = @{ X = [int]$b[0]; Y = [int]$b[1]; W = [int]$b[2]; H = [int]$b[3] }
+            PW = @{ X = [int]$w[0]; Y = [int]$w[1]; W = [int]$w[2]; H = [int]$w[3] }
+            B = $null
+            Work = $null
+        })
+    }
+    $sorted = @($mons | Sort-Object { $_.PB.X }, { $_.PB.Y })
+    $seen = @{}
+    $tags = New-Object System.Collections.Generic.List[string]
+    foreach ($m in $sorted) {
+        $base = $m.Id
+        if ($seen.ContainsKey($base)) { $seen[$base] = $seen[$base] + 1; $m.Id = "$base-$($seen[$base])" } else { $seen[$base] = 1 }
+        # List (desktop icon) coordinates: physical pixels from the desktop list's top-left.
+        $m.B = @{ X = $m.PB.X - $ox; Y = $m.PB.Y - $oy; W = $m.PB.W; H = $m.PB.H }
+        $m.Work = @{ X = $m.PW.X - $ox; Y = $m.PW.Y - $oy; W = $m.PW.W; H = $m.PW.H }
+        $tag = '{0}-{1}x{2}-{3}p' -f $m.Id, $m.PB.W, $m.PB.H, $m.Scale
+        if ($m.Primary) { $tag += '-P' }
+        $tags.Add($tag)
+    }
+    $key = '{0}_{1}' -f $sorted.Count, ($tags -join '_')
+    return @{ Key = $key; Mons = $sorted; Origin = @{ X = $ox; Y = $oy } }
+}
+
+# icon-home.txt: "main" (or no file) = the main display. A hardware ID such as DEL1234 =
+# that monitor while it is active. "desk" (11a) = the monitor saved in icon-home-id.txt;
+# the first time, the old 1080p check picks it once and its ID is saved.
+function Get-IconHomeMon($Topo) {
+    $mons = @($Topo.Mons)
+    $prim = @($mons | Where-Object { $_.Primary } | Select-Object -First 1)
+    $primary = if ($prim.Count -gt 0) { $prim[0] } else { $mons[0] }
+    $word = 'main'
+    $path = Join-Path $Root 'icon-home.txt'
+    if (Test-Path -LiteralPath $path) { $word = ([string](Get-Content -LiteralPath $path -Raw)).Trim() }
+    $want = ''
+    if ($word -match '^[A-Za-z0-9-]{3,}$' -and $word -notmatch '^(?i)(main|desk)$') { $want = $word.ToUpperInvariant() }
+    elseif ($word -eq 'desk') {
+        $idFile = Join-Path $Root 'icon-home-id.txt'
+        if (Test-Path -LiteralPath $idFile) { $want = ([string](Get-Content -LiteralPath $idFile -Raw)).Trim().ToUpperInvariant() }
+        elseif ($mons.Count -gt 1) {
+            $hit = @($mons | Where-Object { $_.Work.W -ge 1800 -and $_.Work.W -le 2000 -and $_.Dpi -le 120 -and $_.Id -ne 'UNKNOWN' } | Select-Object -First 1)
+            if ($hit.Count -gt 0) {
+                $want = $hit[0].Id
+                if (-not $script:ReadOnly) {
+                    try { [System.IO.File]::WriteAllText($idFile, $want); Write-Log "HOME id $want (from 11a desk check)" } catch { }
+                }
+            }
+        }
+    }
+    if ($want) {
+        $m = @($mons | Where-Object { $_.Id -eq $want } | Select-Object -First 1)
+        if ($m.Count -gt 0) { return $m[0] }
+    }
+    return $primary
+}
+
+function Get-SpotPath([string]$Page, [string]$Key, [switch]$Create) {
+    if (-not $Key) { $Key = '0_UNKNOWN' }
+    $dir = Join-Path (Join-Path $Root 'positions') $Key
+    if ($Create -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    return (Join-Path $dir ($Page + '.txt'))
+}
+
+function Write-SpotFile([string]$Path, [string[]]$Lines) {
+    $tmp = $Path + '.tmp'
+    [System.IO.File]::WriteAllLines($tmp, $Lines)
+    [System.IO.File]::Copy($tmp, $Path, $true)
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+}
+
+# A reset page gets a "# reset" file in this setup's folder, so Show-Desktop lays it out
+# fresh instead of falling back to another setup (or the old root file).
+function Write-ResetMarker([string]$Page, [string]$Key) {
+    $path = Get-SpotPath $Page $Key -Create
+    Write-SpotFile $path @('# reset')
+}
+
+# The setup the desktop icons are currently laid out for.
+function Get-LaidOutProfile {
+    if (-not (Test-Path -LiteralPath $ProfileFile)) { return '' }
+    try { return ([System.IO.File]::ReadAllText($ProfileFile)).Trim() } catch { return '' }
+}
+
+function Set-LaidOutProfile([string]$Key) {
+    if (-not $Key -or $script:ReadOnly) { return }
+    if ((Get-LaidOutProfile) -eq $Key) { return }
+    try { [System.IO.File]::WriteAllText($ProfileFile, $Key) } catch { }
+}
+
+function Set-ScreenChanged {
+    if ($script:ReadOnly) { return }
+    try { [System.IO.File]::WriteAllText($ScreenChangedFile, (Get-Date).ToString('o')) } catch { }
+}
+
+function Get-ScreenChangeAge {
+    if (-not (Test-Path -LiteralPath $ScreenChangedFile)) { return 99999 }
+    try {
+        $t = [datetime]::Parse(([System.IO.File]::ReadAllText($ScreenChangedFile)).Trim(), $null, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        return ((Get-Date) - $t).TotalSeconds
+    }
+    catch { return 99999 }
+}
+
+function Format-WorkHeaders($Frame) {
+    $out = New-Object System.Collections.Generic.List[string]
+    $homeId = if ($Frame.MonId) { $Frame.MonId } else { 'UNKNOWN' }
+    $out.Add("# work`t$homeId`t$($Frame.X)`t$($Frame.Y)`t$($Frame.W)`t$($Frame.H)")
+    if ($Frame.Topo) {
+        foreach ($m in $Frame.Topo.Mons) {
+            if ($m.Id -eq $homeId) { continue }
+            $out.Add("# work`t$($m.Id)`t$($m.Work.X)`t$($m.Work.Y)`t$($m.Work.W)`t$($m.Work.H)")
+        }
+    }
+    return $out.ToArray()
+}
+
+# Which active monitor a list point is on (by full bounds). Off every monitor = the icon home.
+function Find-SpotMon([int]$X, [int]$Y, $Frame) {
+    if ($Frame.Topo) {
+        foreach ($m in $Frame.Topo.Mons) {
+            if ($X -ge $m.B.X -and $X -lt ($m.B.X + $m.B.W) -and $Y -ge $m.B.Y -and $Y -lt ($m.B.Y + $m.B.H)) { return $m.Id }
+        }
+    }
+    if ($Frame.MonId) { return $Frame.MonId }
+    return 'UNKNOWN'
+}
+
+# Native restore: the raw spot, kept inside its own monitor's live work area
+# (matched by monId, then by bounds, else the icon home).
+function Clamp-SpotToMon($Spot, $Frame, $Step) {
+    $w = $null
+    if ($Frame -and $Frame.Topo) {
+        if ($Spot.Mon) {
+            foreach ($m in $Frame.Topo.Mons) { if ($m.Id -eq $Spot.Mon) { $w = $m.Work; break } }
+        }
+        if (-not $w) {
+            foreach ($m in $Frame.Topo.Mons) {
+                if ($Spot.X -ge $m.B.X -and $Spot.X -lt ($m.B.X + $m.B.W) -and $Spot.Y -ge $m.B.Y -and $Spot.Y -lt ($m.B.Y + $m.B.H)) { $w = $m.Work; break }
+            }
+        }
+    }
+    if (-not $w -and $Frame) { $w = @{ X = $Frame.X; Y = $Frame.Y; W = $Frame.W; H = $Frame.H } }
+    if (-not $w) { return @{ X = [int]$Spot.X; Y = [int]$Spot.Y } }
+    [int]$hx = 8; [int]$hy = 8
+    if ($Step -and $Step.X -gt 0) { $hx = [int][Math]::Max(8, [Math]::Floor($Step.X / 2)) }
+    if ($Step -and $Step.Y -gt 0) { $hy = [int][Math]::Max(8, [Math]::Floor($Step.Y / 2)) }
+    [int]$minX = $w.X; [int]$minY = $w.Y
+    [int]$maxX = $w.X + $w.W - $hx; [int]$maxY = $w.Y + $w.H - $hy
+    if ($maxX -lt $minX) { $maxX = $minX }
+    if ($maxY -lt $minY) { $maxY = $minY }
+    [int]$nx = $Spot.X; [int]$ny = $Spot.Y
+    if ($nx -lt $minX) { $nx = $minX }
+    if ($ny -lt $minY) { $ny = $minY }
+    if ($nx -gt $maxX) { $nx = $maxX }
+    if ($ny -gt $maxY) { $ny = $maxY }
+    return @{ X = $nx; Y = $ny }
+}
+
+# Borrowed file with the same home screen: is this saved spot on a screen that is active now?
+function Test-SpotOnActive($Spot, $Saved, $Frame) {
+    $w = $Saved.Work
+    if ($w) {
+        if ($Spot.Mon -and $w.Id) { if ($Spot.Mon -eq $w.Id) { return $true } }
+        elseif (($Spot.X -ge ($w.X - 8)) -and ($Spot.X -lt ($w.X + $w.W)) -and ($Spot.Y -ge ($w.Y - 8)) -and ($Spot.Y -lt ($w.Y + $w.H))) { return $true }
+    }
+    if ($Frame -and $Frame.Topo) {
+        foreach ($m in $Frame.Topo.Mons) {
+            if ($Spot.Mon -and $m.Id -eq $Spot.Mon) { return $true }
+            if (-not $Spot.Mon -and $Spot.X -ge $m.B.X -and $Spot.X -lt ($m.B.X + $m.B.W) -and $Spot.Y -ge $m.B.Y -and $Spot.Y -lt ($m.B.Y + $m.B.H)) { return $true }
+        }
+    }
+    return $false
+}
+
+# Same-setup work-area change (taskbar): only home-screen spots scale; others stay raw.
+function Convert-HomeSpot($Src, $Saved, $Frame) {
+    $w = $Saved.Work
+    if (-not $w) { return @{ X = [int]$Src.X; Y = [int]$Src.Y } }
+    $onHome = if ($Src.Mon -and $w.Id) { $Src.Mon -eq $w.Id } else { ($Src.X -ge ($w.X - 8)) -and ($Src.X -lt ($w.X + $w.W)) -and ($Src.Y -ge ($w.Y - 8)) -and ($Src.Y -lt ($w.Y + $w.H)) }
+    if ($onHome) { return Convert-Spot $Src.X $Src.Y $w $Frame }
+    return @{ X = [int]$Src.X; Y = [int]$Src.Y }
+}
+
+# 12b: a borrowed file is "same home" when its home screen (first # work header) has this
+# setup's home monitor ID (or no ID, old files) and the same home work area.
+function Test-SameHomeSaved($Saved, $Frame) {
+    if (-not $Saved -or -not $Saved.Work -or -not $Frame) { return $false }
+    if (-not (Test-SameWork $Saved.Work $Frame)) { return $false }
+    if ($Saved.Work.Id -and ([string]$Saved.Work.Id -ne [string]$Frame.MonId)) { return $false }
+    return $true
+}
+
+# Newest saved file for a page: this setup's own file first; otherwise the most
+# recently saved file from another setup, or the old root positions\<Page>.txt.
+function Resolve-SpotSource([string]$Page, $Frame) {
+    $key = if ($Frame) { [string]$Frame.Key } else { '' }
+    $dir = Join-Path $Root 'positions'
+    if ($key) {
+        $native = Get-SpotPath $Page $key
+        if (Test-Path -LiteralPath $native) {
+            return @{ Path = $native; Native = $true; From = $key; Saved = (Read-Placement $native) }
+        }
+    }
+    if (-not (Test-Path -LiteralPath $dir)) { return $null }
+    $cands = New-Object System.Collections.Generic.List[object]
+    foreach ($d in @(Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue)) {
+        if ($d.Name -eq $key) { continue }
+        $p = Join-Path $d.FullName ($Page + '.txt')
+        if (Test-Path -LiteralPath $p) { $cands.Add(@{ Path = $p; From = $d.Name; Time = (Get-Item -LiteralPath $p).LastWriteTimeUtc }) }
+    }
+    $legacy = Join-Path $dir ($Page + '.txt')
+    if (Test-Path -LiteralPath $legacy) { $cands.Add(@{ Path = $legacy; From = 'legacy'; Time = (Get-Item -LiteralPath $legacy).LastWriteTimeUtc }) }
+    # 12b: setups with the same home screen come first (newest first within each group),
+    # so e.g. Desk-only borrows from Extended (same desk screen) rather than from
+    # a newer TV-only file. Icons that were on a screen that is gone still go through
+    # Map-CrossProfile in Restore-PageSpots (Test-SpotOnActive).
+    foreach ($c in $cands) {
+        $c.Saved = Read-Placement $c.Path
+        $c.Rank = if (Test-SameHomeSaved $c.Saved $Frame) { 1 } else { 0 }
+    }
+    foreach ($c in @($cands | Sort-Object @{ Expression = { $_.Rank }; Descending = $true }, @{ Expression = { $_.Time }; Descending = $true })) {
+        $saved = $c.Saved
+        if ($saved -and $saved.Spots.Count -gt 0) { return @{ Path = $c.Path; Native = $false; From = $c.From; Saved = $saved } }
+    }
+    return $null
+}
+
+# Most common gap between neighbouring saved values (the old setup's icon spacing).
+function Get-SpotPitch([int[]]$Values) {
+    $vals = @($Values | Sort-Object -Unique)
+    if ($vals.Count -lt 2) { return 0 }
+    $counts = @{}
+    for ($i = 1; $i -lt $vals.Count; $i++) {
+        [int]$d = $vals[$i] - $vals[$i - 1]
+        if ($d -lt 24) { continue }
+        if (-not $counts.ContainsKey($d)) { $counts[$d] = 0 }
+        $counts[$d] = $counts[$d] + 1
+    }
+    if ($counts.Count -eq 0) { return 0 }
+    return [int](@($counts.GetEnumerator() | Sort-Object { -$_.Value }, { $_.Key } | Select-Object -First 1).Key)
+}
+
+function Get-CellGrid($Work, $Step, [int[]]$Xs, [int[]]$Ys) {
+    [int]$sx = 0; [int]$sy = 0
+    if ($Step) { $sx = [int]$Step.X; $sy = [int]$Step.Y }
+    [int]$ox = $Work.X; [int]$oy = $Work.Y
+    [int]$cols = 0; [int]$rows = 0
+    if ($sx -gt 0) {
+        $ox = Get-GridOrigin $Work.X $sx $Xs
+        # Only whole cells that fit on the screen count (an icon is one spacing wide).
+        $cols = [Math]::Max(1, [int][Math]::Floor(($Work.X + $Work.W - $ox) / [double]$sx))
+    }
+    if ($sy -gt 0) {
+        $oy = Get-GridOrigin $Work.Y $sy $Ys
+        $rows = [Math]::Max(1, [int][Math]::Floor(($Work.Y + $Work.H - $oy) / [double]$sy))
+    }
+    return @{ OX = $ox; OY = $oy; SX = $sx; SY = $sy; Cols = $cols; Rows = $rows }
+}
+
+function Get-SrcIndex([int]$Value, [int]$Origin, [int]$Pitch, [int]$Count) {
+    if ($Pitch -le 0 -or $Count -le 0) { return -1 }
+    [int]$i = [int][Math]::Round(($Value - $Origin) / [double]$Pitch)
+    if ($i -lt 0) { $i = 0 }
+    if ($i -gt ($Count - 1)) { $i = $Count - 1 }
+    return $i
+}
+
+# Cells used in an unbroken run up to the far edge (bottom row, right column).
+# Those stay on the far edge of the new screen; everything else keeps its index.
+function Get-EndCluster([int[]]$Used, [int]$Count) {
+    $set = @{}
+    foreach ($u in $Used) { $set[[int]$u] = $true }
+    $end = @{}
+    for ([int]$k = $Count - 1; $k -ge 0; $k--) {
+        if (-not $set.ContainsKey($k)) { break }
+        $end[$k] = $true
+    }
+    return $end
+}
+
+function Get-TargetIndex([int]$SrcIdx, [int]$SrcCount, [int]$TgtCount, $End, [double]$Frac) {
+    if ($TgtCount -le 0) { return 0 }
+    [int]$t = 0
+    if ($SrcIdx -lt 0) { $t = [int][Math]::Round($Frac * ($TgtCount - 1)) }
+    elseif ($End.ContainsKey($SrcIdx)) { $t = $TgtCount - 1 - ($SrcCount - 1 - $SrcIdx) }
+    else { $t = $SrcIdx }
+    if ($t -lt 0) { $t = 0 }
+    if ($t -gt ($TgtCount - 1)) { $t = $TgtCount - 1 }
+    return $t
+}
+
+function Find-NearCell([int]$WantCol, [int]$WantRow, $Busy, [int]$Cols, [int]$Rows) {
+    if (-not $Busy.ContainsKey("$WantCol,$WantRow")) { return @{ C = $WantCol; R = $WantRow } }
+    $best = $null
+    [double]$bestD = [double]::MaxValue
+    for ([int]$ci = 0; $ci -lt $Cols; $ci++) {
+        for ([int]$ri = 0; $ri -lt $Rows; $ri++) {
+            if ($Busy.ContainsKey("$ci,$ri")) { continue }
+            [double]$d = (($ci - $WantCol) * ($ci - $WantCol)) + (($ri - $WantRow) * ($ri - $WantRow))
+            if ($d -lt $bestD) { $bestD = $d; $best = @{ C = $ci; R = $ri } }
+        }
+    }
+    return $best
+}
+
+# Cross-setup first visit. Pass 1: icons from the old setup's home screen go to the
+# matching cell on this screen's grid (live spacing; bottom/right edge groups stay on
+# the edge). Pass 2: icons from the old setup's other screen(s) fill free cells from the
+# right-hand column inward, top to bottom. No free cell left = overflow (not moved).
+function Map-CrossProfile($Saved, $Items, $Frame, $Step, $Taken) {
+    $result = @{
+        Moves = (New-Object System.Collections.Generic.List[object])
+        Overflow = (New-Object System.Collections.Generic.List[string])
+        Pass1 = 0
+        Pass2 = 0
+    }
+    $all = @($Items | Where-Object { $_ })
+    if ($all.Count -eq 0) { return $result }
+    $srcHome = $Saved.Work
+    if (-not $srcHome) { $srcHome = @{ Id = ''; X = $Frame.X; Y = $Frame.Y; W = $Frame.W; H = $Frame.H } }
+    $homeId = [string]$srcHome.Id
+    $homeItems = New-Object System.Collections.Generic.List[object]
+    $otherItems = New-Object System.Collections.Generic.List[object]
+    foreach ($it in $all) {
+        $s = $it.Src
+        $onHome = $false
+        if ($s.Mon -and $homeId) { $onHome = ([string]$s.Mon -eq $homeId) }
+        else { $onHome = ($s.X -ge ($srcHome.X - 8)) -and ($s.X -lt ($srcHome.X + $srcHome.W)) -and ($s.Y -ge ($srcHome.Y - 8)) -and ($s.Y -lt ($srcHome.Y + $srcHome.H)) }
+        if ($onHome) { $homeItems.Add($it) } else { $otherItems.Add($it) }
+    }
+    $liveVals = @((Get-LiveSpotMap).Spots.Values)
+    [int[]]$tx = @($liveVals | Where-Object { $_.X -ge ($Frame.X - 4) -and $_.X -lt ($Frame.X + $Frame.W) } | ForEach-Object { [int]$_.X })
+    [int[]]$ty = @($liveVals | Where-Object { $_.Y -ge ($Frame.Y - 4) -and $_.Y -lt ($Frame.Y + $Frame.H) } | ForEach-Object { [int]$_.Y })
+    $tg = Get-CellGrid $Frame $Step $tx $ty
+    if ($tg.Cols -le 0 -or $tg.Rows -le 0) {
+        foreach ($it in $all) { $result.Overflow.Add([string]$it.Label) }
+        return $result
+    }
+    [int[]]$hx = @($homeItems | ForEach-Object { [int]$_.Src.X })
+    [int[]]$hy = @($homeItems | ForEach-Object { [int]$_.Src.Y })
+    $srcStep = $Saved.Step
+    if (-not $srcStep) { $srcStep = @{ X = (Get-SpotPitch $hx); Y = (Get-SpotPitch $hy) } }
+    $sg = Get-CellGrid $srcHome $srcStep $hx $hy
+    $busy = @{}
+    foreach ($p in @($Taken)) {
+        if ($null -eq $p) { continue }
+        [int]$bc = [int][Math]::Round(([int]$p.X - $tg.OX) / [double]$tg.SX)
+        [int]$br = [int][Math]::Round(([int]$p.Y - $tg.OY) / [double]$tg.SY)
+        if ($bc -ge 0 -and $bc -lt $tg.Cols -and $br -ge 0 -and $br -lt $tg.Rows) { $busy["$bc,$br"] = $true }
+    }
+    $plan = New-Object System.Collections.Generic.List[object]
+    foreach ($it in $homeItems) {
+        $s = $it.Src
+        [double]$fx = 0; [double]$fy = 0
+        if ($srcHome.W -gt 0) { $fx = ($s.X - $srcHome.X) / [double]$srcHome.W }
+        if ($srcHome.H -gt 0) { $fy = ($s.Y - $srcHome.Y) / [double]$srcHome.H }
+        $isBin = if ($it.Label -like '* Bin') { 1 } else { 0 }
+        $plan.Add([pscustomobject]@{
+            It = $it
+            SC = (Get-SrcIndex $s.X $sg.OX $sg.SX $sg.Cols)
+            SR = (Get-SrcIndex $s.Y $sg.OY $sg.SY $sg.Rows)
+            FX = $fx
+            FY = $fy
+            Bin = $isBin
+        })
+    }
+    [int[]]$usedC = @($plan | ForEach-Object { [int]$_.SC } | Where-Object { $_ -ge 0 })
+    [int[]]$usedR = @($plan | ForEach-Object { [int]$_.SR } | Where-Object { $_ -ge 0 })
+    $endC = Get-EndCluster $usedC $sg.Cols
+    $endR = Get-EndCluster $usedR $sg.Rows
+    foreach ($p in @($plan | Sort-Object Bin, SR, SC)) {
+        [int]$wc = Get-TargetIndex $p.SC $sg.Cols $tg.Cols $endC $p.FX
+        [int]$wr = Get-TargetIndex $p.SR $sg.Rows $tg.Rows $endR $p.FY
+        $cell = Find-NearCell $wc $wr $busy $tg.Cols $tg.Rows
+        if (-not $cell) { $result.Overflow.Add([string]$p.It.Label); continue }
+        $busy["$($cell.C),$($cell.R)"] = $true
+        $result.Moves.Add([pscustomobject]@{ Label = $p.It.Label; Index = $p.It.Index; X = [int]($tg.OX + $cell.C * $tg.SX); Y = [int]($tg.OY + $cell.R * $tg.SY) })
+        $result.Pass1 = $result.Pass1 + 1
+    }
+    # Pass 2: rightmost old column lands in the rightmost free column, top to bottom.
+    $queue = @($otherItems | Sort-Object @{ Expression = { [int]$_.Src.X }; Descending = $true }, @{ Expression = { [int]$_.Src.Y }; Descending = $false })
+    [int]$qi = 0
+    for ([int]$ci = $tg.Cols - 1; $ci -ge 0 -and $qi -lt $queue.Count; $ci--) {
+        for ([int]$ri = 0; $ri -lt $tg.Rows -and $qi -lt $queue.Count; $ri++) {
+            if ($busy.ContainsKey("$ci,$ri")) { continue }
+            $busy["$ci,$ri"] = $true
+            $it = $queue[$qi]
+            $qi++
+            $result.Moves.Add([pscustomobject]@{ Label = $it.Label; Index = $it.Index; X = [int]($tg.OX + $ci * $tg.SX); Y = [int]($tg.OY + $ri * $tg.SY) })
+            $result.Pass2 = $result.Pass2 + 1
+        }
+    }
+    while ($qi -lt $queue.Count) { $result.Overflow.Add([string]$queue[$qi].Label); $qi++ }
+    return $result
+}
+
+# Layout buttons after a setup change: this setup's own _placed.txt if it has one,
+# otherwise mapped (Pass 1 / Pass 2) from the old setup's _placed.txt or the old root one.
+function Restore-NavSpots([string]$OldKey, $Frame, $NavNames) {
+    $navLabels = @($NavNames | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) })
+    if ($navLabels.Count -eq 0 -or -not $Frame) { return }
+    Ensure-Spots
+    $live = Get-LiveSpotMap
+    $step = Get-IconStep
+    $nativePath = Get-SpotPath '_placed' $Frame.Key
+    if (Test-Path -LiteralPath $nativePath) {
+        $saved = Read-Placement $nativePath
+        $n = 0
+        foreach ($label in $navLabels) {
+            if (-not $saved -or -not $live.Spots.ContainsKey($label) -or -not $saved.Spots.ContainsKey($label)) { continue }
+            $pt = Clamp-SpotToMon $saved.Spots[$label] $Frame $step
+            [DeskSpots]::Move($live.Spots[$label].Index, [int]$pt.X, [int]$pt.Y)
+            $n++
+        }
+        Write-Log "NAV-RESTORE native $n"
+        return
+    }
+    # 12b: pick the source like the page fallback does. The setup just left ($OldKey) is
+    # used when it has the same home screen; otherwise a same-home setup's _placed.txt
+    # (newest first) wins over it. With no same-home source, the old choice stays.
+    $oldPath = ''
+    $oldFrom = ''
+    if ($OldKey -and $OldKey -ne $Frame.Key) { $oldPath = Get-SpotPath '_placed' $OldKey; $oldFrom = $OldKey }
+    if (-not $oldPath -or -not (Test-Path -LiteralPath $oldPath)) { $oldPath = Join-Path (Join-Path $Root 'positions') '_placed.txt'; $oldFrom = 'legacy' }
+    $saved = $null
+    if (Test-Path -LiteralPath $oldPath) { $saved = Read-Placement $oldPath }
+    if (-not (Test-SameHomeSaved $saved $Frame)) {
+        $navCands = New-Object System.Collections.Generic.List[object]
+        $posDir = Join-Path $Root 'positions'
+        foreach ($d in @(Get-ChildItem -LiteralPath $posDir -Directory -ErrorAction SilentlyContinue)) {
+            if ($d.Name -eq $Frame.Key -or $d.Name -eq $oldFrom) { continue }
+            $np = Join-Path $d.FullName '_placed.txt'
+            if (-not (Test-Path -LiteralPath $np)) { continue }
+            $ns = Read-Placement $np
+            if (-not $ns -or $ns.Spots.Count -eq 0) { continue }
+            if (Test-SameHomeSaved $ns $Frame) { $navCands.Add(@{ Path = $np; From = $d.Name; Saved = $ns; Time = (Get-Item -LiteralPath $np).LastWriteTimeUtc }) }
+        }
+        $legacyNav = Join-Path $posDir '_placed.txt'
+        if ($oldFrom -ne 'legacy' -and (Test-Path -LiteralPath $legacyNav)) {
+            $ls = Read-Placement $legacyNav
+            if ($ls -and $ls.Spots.Count -gt 0 -and (Test-SameHomeSaved $ls $Frame)) { $navCands.Add(@{ Path = $legacyNav; From = 'legacy'; Saved = $ls; Time = (Get-Item -LiteralPath $legacyNav).LastWriteTimeUtc }) }
+        }
+        $pick = @($navCands | Sort-Object @{ Expression = { $_.Time }; Descending = $true } | Select-Object -First 1)
+        if ($pick.Count -gt 0) { $oldPath = $pick[0].Path; $oldFrom = $pick[0].From; $saved = $pick[0].Saved }
+    }
+    if (-not $saved) { return }
+    if ($Frame.Aligned -and (Test-SameHomeSaved $saved $Frame)) {
+        # 12b: same home screen and work area = the buttons' spots are already right.
+        # Copy them raw (clamped to their monitor) instead of mapping. _placed.txt has no
+        # # step header, and buttons in one row give no row pitch, so mapping moved them up a row.
+        $n = 0
+        foreach ($label in $navLabels) {
+            if (-not $live.Spots.ContainsKey($label) -or -not $saved.Spots.ContainsKey($label)) { continue }
+            $pt = Clamp-SpotToMon $saved.Spots[$label] $Frame $step
+            [DeskSpots]::Move($live.Spots[$label].Index, [int]$pt.X, [int]$pt.Y)
+            $n++
+        }
+        Write-Log "NAV-RESTORE same-home $n from=$oldFrom"
+        return
+    }
+    if ($step.X -le 0 -or $step.Y -le 0) { return }
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($label in $navLabels) {
+        if (-not $live.Spots.ContainsKey($label) -or -not $saved.Spots.ContainsKey($label)) { continue }
+        $items.Add([pscustomobject]@{ Label = $label; Index = $live.Spots[$label].Index; Src = $saved.Spots[$label] })
+    }
+    if ($items.Count -eq 0) { return }
+    $map = Map-CrossProfile $saved $items.ToArray() $Frame $step @()
+    foreach ($m in (Sort-IconMoves $map.Moves)) { [DeskSpots]::Move($m.Index, $m.X, $m.Y) }
+    Write-Log "NAV-RESTORE mapped $($map.Moves.Count) overflow=$($map.Overflow.Count) from=$oldFrom"
+}
+
+# Watcher: the screen setup changed and has settled. Restore once (buttons, then the page).
+function Invoke-ProfileChange([string]$OldKey, $Frame) {
+    Clear-SizeDirty
+    Set-ScreenChanged
+    $pages = @(Load-Pages)
+    $nav = @($pages | ForEach-Object { $_.Button })
+    $activeFile = Join-Path $Root 'active-page.txt'
+    $active = if (Test-Path -LiteralPath $activeFile) { (Get-Content -LiteralPath $activeFile -Raw).Trim() } else { '' }
+    try { Restore-NavSpots $OldKey $Frame $nav } catch { Write-Log "NAV-FAIL $($_.Exception.Message)" }
+    $script:LastRestorePlan = @{}
+    $script:LastRestoreMode = 'none'
+    if ($active -and ($pages.Name -contains $active)) {
+        try { Restore-PageSpots $active $nav } catch { Write-Log "WATCH-FAIL restore $($_.Exception.Message)" }
+    }
+    Set-LaidOutProfile $Frame.Key
+    Write-LivePlacement $Frame
+    Write-Log "WATCH profile $OldKey -> $($Frame.Key) page=$active mode=$($script:LastRestoreMode)"
+}
+
+# One recheck after a restore: icons Explorer moved more than 24 px go back once. No hold loop.
+function Recheck-LastRestore {
+    $plan = $script:LastRestorePlan
+    if (-not $plan -or $plan.Count -eq 0) { return 0 }
+    $live = Get-LiveSpotMap
+    $n = 0
+    foreach ($label in @($plan.Keys)) {
+        if (-not $live.Spots.ContainsKey($label)) { continue }
+        $want = $plan[$label]
+        $cur = $live.Spots[$label]
+        if (([Math]::Abs($cur.X - $want.X) -le 24) -and ([Math]::Abs($cur.Y - $want.Y) -le 24)) { continue }
+        [DeskSpots]::Move($cur.Index, [int]$want.X, [int]$want.Y)
+        $n++
+    }
+    $script:LastRestorePlan = @{}
+    return $n
 }
 
 function Format-WorkHeader($Frame) {
@@ -1689,45 +2452,56 @@ function Convert-Spot([int]$X, [int]$Y, $From, $To) {
 }
 
 function Read-Placement([string]$Path) {
+    # 12a: reads "# work<TAB>monId<TAB>X<TAB>Y<TAB>W<TAB>H" (one per monitor, home first) and the
+    # old "# work<TAB>X<TAB>Y<TAB>W<TAB>H". Rows: label, X, Y and an optional monId.
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
-    $work = $null
+    $works = New-Object System.Collections.Generic.List[object]
+    $step = $null
     $spots = @{}
     $order = New-Object System.Collections.Generic.List[string]
     foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
         if (-not $line) { continue }
         if ($line.StartsWith('# work')) {
             $p = $line -split "`t"
-            if ($p.Count -ge 5) {
-                $work = @{ X = [int]$p[1]; Y = [int]$p[2]; W = [int]$p[3]; H = [int]$p[4] }
+            try {
+                if ($p.Count -ge 6) { $works.Add(@{ Id = [string]$p[1]; X = [int]$p[2]; Y = [int]$p[3]; W = [int]$p[4]; H = [int]$p[5] }) }
+                elseif ($p.Count -ge 5) { $works.Add(@{ Id = ''; X = [int]$p[1]; Y = [int]$p[2]; W = [int]$p[3]; H = [int]$p[4] }) }
             }
+            catch { }
+            continue
+        }
+        if ($line.StartsWith('# step')) {
+            $p = $line -split "`t"
+            try { if ($p.Count -ge 3 -and [int]$p[1] -gt 0 -and [int]$p[2] -gt 0) { $step = @{ X = [int]$p[1]; Y = [int]$p[2] } } } catch { }
             continue
         }
         if ($line.StartsWith('#')) { continue }
-        $p = $line -split "`t", 3
+        $p = $line -split "`t", 4
         if ($p.Count -lt 3) { continue }
         $label = $p[0]
         if (-not $label) { continue }
+        try { $sx = [int]$p[1]; $sy = [int]$p[2] } catch { continue }
+        $mon = if ($p.Count -ge 4) { ([string]$p[3]).Trim() } else { '' }
         if (-not $spots.ContainsKey($label)) { [void]$order.Add($label) }
-        $spots[$label] = @{ X = [int]$p[1]; Y = [int]$p[2] }
+        $spots[$label] = @{ X = $sx; Y = $sy; Mon = $mon }
     }
-    return @{ Work = $work; Spots = $spots; Order = $order }
+    $work = if ($works.Count -gt 0) { $works[0] } else { $null }
+    return @{ Work = $work; Works = $works.ToArray(); Step = $step; Spots = $spots; Order = $order }
 }
 
 function Write-PlacementFile($Spots, $Order, $Frame) {
-    $dir = Join-Path $Root 'positions'
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
-    $path = Join-Path $dir '_placed.txt'
+    # 12a: one _placed.txt per screen setup. The old root positions\_placed.txt is left alone.
+    if (-not $Frame -or -not $Frame.Key) { return }
+    $path = Get-SpotPath '_placed' $Frame.Key -Create
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add((Format-WorkHeader $Frame))
+    foreach ($h in (Format-WorkHeaders $Frame)) { $lines.Add($h) }
     foreach ($label in @($Order)) {
         if (-not $Spots.ContainsKey($label)) { continue }
         $s = $Spots[$label]
-        $lines.Add("$label`t$($s.X)`t$($s.Y)")
+        $mon = Find-SpotMon ([int]$s.X) ([int]$s.Y) $Frame
+        $lines.Add("$label`t$($s.X)`t$($s.Y)`t$mon")
     }
-    $tmp = $path + '.tmp'
-    [System.IO.File]::WriteAllLines($tmp, $lines)
-    [System.IO.File]::Copy($tmp, $path, $true)
-    Remove-Item -LiteralPath $tmp -Force
+    Write-SpotFile $path $lines.ToArray()
 }
 
 function Get-LiveSpotMap {
@@ -1745,8 +2519,11 @@ function Get-LiveSpotMap {
 }
 
 function Write-LivePlacement($Frame) {
-    if (-not $Frame) { $Frame = Get-PrimaryFrame }
+    if (-not $Frame) { $Frame = Get-IconFrame }
     if (-not $Frame -or -not $Frame.Aligned) { return }
+    # 12a: never record a desktop that hasn't been put back for this screen setup yet.
+    $laid = Get-LaidOutProfile
+    if ($laid -and $laid -ne $Frame.Key) { return }
     $live = Get-LiveSpotMap
     if ($live.Spots.Count -eq 0) { return }
     $spots = @{}
@@ -1761,7 +2538,7 @@ function Write-MappedPlacement($Saved, $Frame) {
     $order = New-Object System.Collections.Generic.List[string]
     foreach ($label in @($Saved.Order)) {
         $src = $Saved.Spots[$label]
-        $spots[$label] = Convert-Spot $src.X $src.Y $Saved.Work $Frame
+        $spots[$label] = Convert-HomeSpot $src $Saved $Frame
         [void]$order.Add($label)
     }
     Write-PlacementFile $spots $order $Frame
@@ -1773,14 +2550,17 @@ function Apply-Placement($Saved, $Frame) {
     foreach ($label in @($Saved.Order)) {
         if (-not $live.Spots.ContainsKey($label)) { continue }
         $src = $Saved.Spots[$label]
-        $pt = Convert-Spot $src.X $src.Y $Saved.Work $Frame
+        $pt = Convert-HomeSpot $src $Saved $Frame
         $moves.Add([pscustomobject]@{ Label = $label; Index = $live.Spots[$label].Index; X = $pt.X; Y = $pt.Y })
     }
     $n = 0
+    $plan = @{}
     foreach ($move in (Sort-IconMoves $moves)) {
         [DeskSpots]::Move($move.Index, $move.X, $move.Y)
+        $plan[[string]$move.Label] = @{ X = [int]$move.X; Y = [int]$move.Y }
         $n++
     }
+    $script:LastRestorePlan = $plan
     return $n
 }
 
@@ -1790,7 +2570,7 @@ function Assert-Placement($Saved, $Frame) {
     foreach ($label in @($Saved.Order)) {
         if (-not $live.Spots.ContainsKey($label)) { continue }
         $src = $Saved.Spots[$label]
-        $pt = Convert-Spot $src.X $src.Y $Saved.Work $Frame
+        $pt = Convert-HomeSpot $src $Saved $Frame
         $cur = $live.Spots[$label]
         if (([Math]::Abs($cur.X - $pt.X) -le 24) -and ([Math]::Abs($cur.Y - $pt.Y) -le 24)) { continue }
         $moves.Add([pscustomobject]@{ Label = $label; Index = $cur.Index; X = $pt.X; Y = $pt.Y })
@@ -1800,23 +2580,24 @@ function Assert-Placement($Saved, $Frame) {
         [DeskSpots]::Move($move.Index, $move.X, $move.Y)
         $n++
     }
-    # 10-10e: no per-second log here; the watcher logs when a hold starts and ends.
     $script:holdMoved += $n
     return $n
 }
 
 function Add-MissingSpotHeaders {
+    # 12a: only this screen setup's folder. The old root files are read-only now.
     $frame = Get-IconFrame
     if (-not $frame -or -not $frame.Aligned) { return }
-    $dir = Join-Path $Root 'positions'
+    $dir = Join-Path (Join-Path $Root 'positions') $frame.Key
     if (-not (Test-Path -LiteralPath $dir)) { return }
-    $header = Format-WorkHeader $frame
+    $header = @(Format-WorkHeaders $frame)
     Get-ChildItem -LiteralPath $dir -Filter '*.txt' -File | Where-Object { $_.Name -notlike '_*' } | ForEach-Object {
         $lines = @([System.IO.File]::ReadAllLines($_.FullName) | Where-Object { $_ -ne '' })
         if ($lines.Count -gt 0 -and $lines[0].StartsWith('# work')) { return }
-        $out = @($header) + $lines
-        [System.IO.File]::WriteAllLines($_.FullName, $out)
-        Write-Log "PLACE header $($_.Name)"
+        if ($lines.Count -gt 0 -and $lines[0].StartsWith('# reset')) { return }
+        $out = $header + $lines
+        Write-SpotFile $_.FullName $out
+        Write-Log "PLACE header $($frame.Key)\$($_.Name)"
     }
 }
 
@@ -1824,28 +2605,31 @@ function Sync-Placement([switch]$Announce) {
     $frame = Get-IconFrame
     if (-not $frame -or -not $frame.Aligned) {
         if (-not $script:alignLogged) {
-            $list = if ($frame) { $frame.List } else { '?' }
+            $listText = if ($frame) { $frame.List } else { '?' }
             $virt = if ($frame) { $frame.Virt } else { '?' }
-            Write-Log "PLACE skip list=$list virt=$virt"
+            Write-Log "PLACE skip list=$listText virt=$virt"
             $script:alignLogged = $true
         }
         return
     }
-    $path = Join-Path (Join-Path $Root 'positions') '_placed.txt'
+    # 12a: a screen setup change is handled by Invoke-ProfileChange, not here.
+    $laid = Get-LaidOutProfile
+    if ($laid -and $laid -ne $frame.Key) { return }
+    $path = Get-SpotPath '_placed' $frame.Key
     if (-not (Test-Path -LiteralPath $path)) {
         Write-LivePlacement $frame
-        Write-Log "PLACE init $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi)"
+        Write-Log "PLACE init $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi) $($frame.Key)"
         return
     }
     $saved = Read-Placement $path
     if (-not $saved -or -not $saved.Work -or $saved.Spots.Count -eq 0) {
         Write-LivePlacement $frame
-        Write-Log "PLACE init $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi)"
+        Write-Log "PLACE init $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi) $($frame.Key)"
         return
     }
     if (Test-SameWork $saved.Work $frame) {
         Write-LivePlacement $frame
-        if ($Announce) { Write-Log "PLACE same $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi) screens=$($frame.Screens)" }
+        if ($Announce) { Write-Log "PLACE same $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi) screens=$($frame.Screens) $($frame.Key)" }
         return
     }
     $liveNow = Get-LiveSpotMap
@@ -1872,7 +2656,8 @@ function Check-ActiveSize($Frame, [switch]$Restore) {
     if (-not $active) { return 'none' }
     $dirty = Get-SizeDirty
     if ($dirty -and $dirty -ne $active) { Clear-SizeDirty; $dirty = '' }   # left over from another page
-    $had = Get-SavedWork $active
+    $key = if ($Frame) { [string]$Frame.Key } else { '' }
+    $had = Get-SavedWork $active $key
     if (-not $had) { return 'none' }
     if (-not $Frame -or -not $Frame.Aligned) { return 'unknown' }
     if (-not (Test-SameWork $had $Frame)) {
@@ -1924,12 +2709,15 @@ function Watch-Displays {
             Add-MissingSpotHeaders
             $frame = Get-IconFrame
             if ($frame -and $frame.Aligned) {
-                Write-Log "WATCH icons $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi) screens=$($frame.Screens) list=$($frame.List) dev=$($frame.Device)"
-                try { Check-ActiveSize $frame | Out-Null } catch { Write-Log "WATCH-FAIL size $($_.Exception.Message)" }
-                $placed = Join-Path (Join-Path $Root 'positions') '_placed.txt'
-                if (-not (Test-Path -LiteralPath $placed)) {
-                    Write-LivePlacement $frame
-                    Write-Log "PLACE init $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi)"
+                Write-Log "WATCH icons $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi) screens=$($frame.Screens) list=$($frame.List) dev=$($frame.Device) home=$($frame.MonId) profile=$($frame.Key)"
+                if (-not (Get-LaidOutProfile)) { Set-LaidOutProfile $frame.Key }
+                if ((Get-LaidOutProfile) -eq $frame.Key) {
+                    try { Check-ActiveSize $frame | Out-Null } catch { Write-Log "WATCH-FAIL size $($_.Exception.Message)" }
+                    $placed = Get-SpotPath '_placed' $frame.Key
+                    if (-not (Test-Path -LiteralPath $placed)) {
+                        Write-LivePlacement $frame
+                        Write-Log "PLACE init $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi) $($frame.Key)"
+                    }
                 }
             }
             else {
@@ -1943,8 +2731,10 @@ function Watch-Displays {
 
     $pending = ''
     $pendingHits = 0
-    $holdUntil = [datetime]::MinValue
+    $recheckAt = [datetime]::MinValue
     $lastRefresh = [datetime]::MinValue
+    $script:topoSig = ''
+    $script:topoHits = 0
     try {
         while ($true) {
             Start-Sleep -Seconds 1
@@ -1960,9 +2750,45 @@ function Watch-Displays {
                         Write-Log "WATCH skip $why"
                         $script:watchAlign = $why
                     }
+                    # 12a: HDMI wake or a switch in progress. Nothing is restored now, and
+                    # page-switch saves wait out the cooldown after it settles.
+                    Set-ScreenChanged
+                    $script:topoSig = ''; $script:topoHits = 0
                     continue
                 }
                 $script:watchAlign = ''
+                # 12a: screen setup change (monitors, resolution, scale or main screen).
+                # Wait until the same setup has held for about 2 seconds, then restore once.
+                $laid = Get-LaidOutProfile
+                if (-not $laid) { Set-LaidOutProfile $frame.Key; $laid = $frame.Key }
+                if ($frame.Key -ne $laid) {
+                    $tsig = '{0}|{1},{2},{3},{4}' -f $frame.Key, $frame.X, $frame.Y, $frame.W, $frame.H
+                    if ($script:topoSig -eq $tsig) { $script:topoHits++ }
+                    else {
+                        $script:topoSig = $tsig
+                        $script:topoHits = 1
+                        Set-ScreenChanged
+                        Write-Log "WATCH settle $laid -> $($frame.Key)"
+                    }
+                    if ($script:topoHits -lt 3) { continue }
+                    $script:topoSig = ''; $script:topoHits = 0
+                    Invoke-ProfileChange $laid $frame
+                    $pending = ''; $pendingHits = 0
+                    $recheckAt = (Get-Date).AddSeconds(2)
+                    $lastRefresh = Get-Date
+                    continue
+                }
+                $script:topoSig = ''; $script:topoHits = 0
+                # 12a: one recheck 2 s after a restore replaces the old 10 s hold (moved=126 fight).
+                if ($recheckAt -ne [datetime]::MinValue) {
+                    if ((Get-Date) -lt $recheckAt) { continue }
+                    $recheckAt = [datetime]::MinValue
+                    $n = Recheck-LastRestore
+                    Write-Log "PLACE recheck moved=$n"
+                    Write-LivePlacement $frame
+                    $lastRefresh = Get-Date
+                    continue
+                }
                 # AXION 10-10d: size-dirty bookkeeping. Mark at once; restore only
                 # after the saved size has held for 2 ticks, so a blink doesn't restore twice.
                 $sizeSig = '{0},{1},{2},{3}' -f $frame.X, $frame.Y, $frame.W, $frame.H
@@ -1970,21 +2796,20 @@ function Watch-Displays {
                 if (Get-SizeDirty) {
                     $hadWork = $null
                     $af = Join-Path $Root 'active-page.txt'
-                    if (Test-Path -LiteralPath $af) { $hadWork = Get-SavedWork ((Get-Content -LiteralPath $af -Raw).Trim()) }
+                    if (Test-Path -LiteralPath $af) { $hadWork = Get-SavedWork ((Get-Content -LiteralPath $af -Raw).Trim()) $frame.Key }
                     if ($hadWork -and (Test-SameWork $hadWork $frame) -and $script:sizeHits -lt 2) { continue }
                 }
                 $sizeState = Check-ActiveSize $frame
                 if ($sizeState -eq 'restored') {
                     $pending = ''; $pendingHits = 0
-                    Write-LivePlacement $frame
-                    $holdUntil = (Get-Date).AddSeconds(10); Start-PlaceHold
+                    $recheckAt = (Get-Date).AddSeconds(2)
                     $lastRefresh = Get-Date
                     continue
                 }
-                $path = Join-Path (Join-Path $Root 'positions') '_placed.txt'
+                $path = Get-SpotPath '_placed' $frame.Key
                 if (-not (Test-Path -LiteralPath $path)) {
                     Write-LivePlacement $frame
-                    Write-Log "PLACE init $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi)"
+                    Write-Log "PLACE init $($frame.X),$($frame.Y) $($frame.W)x$($frame.H) dpi=$($frame.Dpi) $($frame.Key)"
                     continue
                 }
                 $saved = Read-Placement $path
@@ -1992,7 +2817,7 @@ function Watch-Displays {
                 $sig = '{0},{1},{2},{3}' -f $frame.X, $frame.Y, $frame.W, $frame.H
                 if (-not (Test-SameWork $saved.Work $frame)) {
                     if ($pending -eq $sig) { $pendingHits++ } else { $pending = $sig; $pendingHits = 1 }
-                    # Four matching seconds. The TV link can sit on a temporary size first.
+                    # Same screen setup, new work area (taskbar). Four matching seconds first.
                     if ($pendingHits -ge 4) {
                         $liveNow = Get-LiveSpotMap
                         if ($liveNow.Spots.Count -eq 0) { continue }
@@ -2002,26 +2827,19 @@ function Watch-Displays {
                         Write-Log "PLACE $($saved.Work.W)x$($saved.Work.H) -> $($frame.W)x$($frame.H) $n"
                         $pending = ''
                         $pendingHits = 0
-                        $holdUntil = (Get-Date).AddSeconds(10); Start-PlaceHold
+                        $recheckAt = (Get-Date).AddSeconds(2)
                         $lastRefresh = Get-Date
                     }
                     continue
                 }
                 if ($pendingHits -gt 0) {
-                    # Back on the saved size before the new one held still.
-                    # Keep the saved spots. A half-moved desktop must not become the record.
-                    Assert-Placement $saved $frame | Out-Null
-                    Write-Log 'PLACE blink'
+                    # Back on the saved size before the new one held still. Put spots back once.
+                    $n = Assert-Placement $saved $frame
+                    Write-Log "PLACE blink moved=$n"
                     $pending = ''
                     $pendingHits = 0
-                    $holdUntil = (Get-Date).AddSeconds(10); Start-PlaceHold
                     continue
                 }
-                if ((Get-Date) -lt $holdUntil) {
-                    Assert-Placement $saved $frame | Out-Null
-                    continue
-                }
-                End-PlaceHold
                 if (((Get-Date) - $lastRefresh).TotalSeconds -ge 2) {
                     Write-LivePlacement $frame
                     $lastRefresh = Get-Date
@@ -2192,8 +3010,10 @@ function Set-DefaultGrid([string[]]$Labels) {
 }
 
 function Reset-LayoutPage([string]$Name, $Pages) {
-    $path = Join-Path (Join-Path $Root 'positions') ($Name + '.txt')
-    Remove-Exact $path
+    # 12a: resets this screen setup's spots only; other setups and the old root files stay.
+    $resetFrame = Get-IconFrame
+    $resetKey = if ($resetFrame) { $resetFrame.Key } else { '0_UNKNOWN' }
+    Write-ResetMarker $Name $resetKey
     $activeFile = Join-Path $Root 'active-page.txt'
     $active = if (Test-Path -LiteralPath $activeFile) { (Get-Content -LiteralPath $activeFile -Raw).Trim() } else { '' }
     if ($active -eq $Name) {
@@ -2247,7 +3067,10 @@ function Snap-LayoutPage([string]$Name, $Pages) {
     if ($step.X -le 0 -or $step.Y -le 0) { return }
     $nav = @($Pages | ForEach-Object { $_.Button })
     $navLabels = @($nav | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) })
-    $icons = @((Get-LiveSpotMap).Spots.GetEnumerator() | Where-Object { $navLabels -notcontains $_.Key } | ForEach-Object {
+    # 12a: only icons on the icon-home screen snap; icons on another monitor stay put.
+    $icons = @((Get-LiveSpotMap).Spots.GetEnumerator() | Where-Object {
+        $navLabels -notcontains $_.Key -and $_.Value.X -ge ($frame.X - 8) -and $_.Value.X -lt ($frame.X + $frame.W) -and $_.Value.Y -ge ($frame.Y - 8) -and $_.Value.Y -lt ($frame.Y + $frame.H)
+    } | ForEach-Object {
         [pscustomobject]@{ Label = $_.Key; Index = $_.Value.Index; X = $_.Value.X; Y = $_.Value.Y }
     })
     if ($icons.Count -eq 0) { return }
@@ -2293,10 +3116,10 @@ function Snap-LayoutPage([string]$Name, $Pages) {
 }
 
 function Reset-AllLayouts($Pages) {
-    $dir = Join-Path $Root 'positions'
-    if (Test-Path -LiteralPath $dir) {
-        Get-ChildItem -LiteralPath $dir -Filter '*.txt' -File | ForEach-Object { Remove-Exact $_.FullName }
-    }
+    # 12a: resets every layout for this screen setup only; other setups and the old root files stay.
+    $resetFrame = Get-IconFrame
+    $resetKey = if ($resetFrame) { $resetFrame.Key } else { '0_UNKNOWN' }
+    foreach ($pg in @($Pages)) { Write-ResetMarker $pg.Name $resetKey }
     $nav = @($Pages | ForEach-Object { Get-DesktopLabel $_.Button })
     $others = New-Object System.Collections.Generic.List[string]
     foreach ($row in (Get-SpotRows)) {
@@ -2463,7 +3286,40 @@ if ($PickRemove) {
     $RemovePage = $choice
 }
 
+# 12a: read-only check of the screen setup key and where each page would restore from.
+if ($ShowProfile) {
+    $script:ReadOnly = $true
+    Ensure-DeskScreen
+    try { [void][DeskScreen]::EnableDpi() } catch { }
+    $script:deskDpi = $true
+    $f = Get-IconFrame
+    if (-not $f) { 'no-screen'; exit 1 }
+    "profile=$($f.Key)"
+    "home=$($f.MonId) work=$($f.X),$($f.Y) $($f.W)x$($f.H) dpi=$($f.Dpi) aligned=$($f.Aligned) list=$($f.List) virt=$($f.Virt)"
+    if ($f.Topo) {
+        foreach ($m in $f.Topo.Mons) {
+            "mon $($m.Id) dev=$($m.Dev) primary=$($m.Primary) bounds=$($m.PB.X),$($m.PB.Y) $($m.PB.W)x$($m.PB.H) work=$($m.Work.X),$($m.Work.Y) $($m.Work.W)x$($m.Work.H) scale=$($m.Scale)p raw=$($m.Raw)"
+        }
+    }
+    "laid-out=$(Get-LaidOutProfile)"
+    $st = Get-IconStep
+    "step=$($st.X)x$($st.Y)"
+    try {
+        foreach ($pg in (Load-Pages)) {
+            $srcInfo = Resolve-SpotSource $pg.Name $f
+            if ($srcInfo) {
+                $kind = if ($srcInfo.Native) { 'native' } else { 'fallback' }
+                "page $($pg.Name): $kind from=$($srcInfo.From) spots=$($srcInfo.Saved.Spots.Count)"
+            }
+            else { "page $($pg.Name): none" }
+        }
+    }
+    catch { "pages: $($_.Exception.Message)" }
+    exit 0
+}
+
 $mutex = New-Object System.Threading.Mutex($false, 'Local\DeskSwitch')
+$saveSkipped = $false
 $locked = $false
 $note = ''
 $explain = $false
@@ -2516,6 +3372,17 @@ try {
         elseif ($RestoreActive) {
             Check-ActiveSize (Get-IconFrame) -Restore | Out-Null
         }
+        elseif ($SaveCurrent) {
+            # 12a: Control Panel "Save current page". Exit 4 = not saved (reason in save-note.txt).
+            if (-not $active -or -not ($pages.Name -contains $active)) {
+                Write-Log 'SPOTS-SKIP-MANUAL no active layout'
+                $saveSkipped = $true
+            }
+            else {
+                Save-PageSpots $active @($pages | ForEach-Object { $_.Button }) -Manual
+                if (-not $script:SaveOk) { $saveSkipped = $true }
+            }
+        }
         else {
             $addedName = ''
             if ($AddPage) {
@@ -2560,7 +3427,7 @@ catch {
     $failed = $true
     $explain = $false
     $note = $_.Exception.Message
-    Write-Log "FAIL $Profile$AddPage$RemovePage$SnapPage$(if ($RestoreActive) { 'RestoreActive' }) :: $($_.Exception.Message)"
+    Write-Log "FAIL $Profile$AddPage$RemovePage$SnapPage$(if ($RestoreActive) { 'RestoreActive' })$(if ($SaveCurrent) { 'SaveCurrent' }) :: $($_.Exception.Message)"
 }
 finally {
     if ($locked) { $mutex.ReleaseMutex() | Out-Null }
@@ -2573,3 +3440,4 @@ if ($explain) {
     Set-Content -LiteralPath $ExplainedFile -Value 'shown' -Encoding ASCII
 }
 if ($failed) { exit 1 }
+if ($saveSkipped) { exit 4 }
