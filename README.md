@@ -52,7 +52,7 @@ Double-click `Uninstall.vbs` in the installed folder. That removes this copy's l
 
 ## Screens
 
-Each screen setup keeps its own icon spots. A screen setup is the set of screens that are on, with their resolution, scaling and which one is the main display. For example, desk + TV extended, desk only, and TV only are three setups. When you switch setups with Win+P or by unplugging a screen, the watcher waits until the new setup has held steady for a couple of seconds, then puts back the spots saved for that setup.
+**Now Supports Multiple Monitors Cleanly.** Each screen setup keeps its own icon spots. A screen setup is the set of screens that are on, with their resolution, scaling and which one is the main display. For example, desk + TV extended, desk only, and TV only are three setups. When you switch setups with Win+P or by unplugging a screen, the watcher waits until the new setup has held steady for a couple of seconds, then puts back the spots saved for that setup.
 
 The first time you use a setup, there are no saved spots yet. Desk Switch borrows the layout from a setup you already arranged, preferring one that uses the same home screen, and maps it onto the new setup. Icons that were on a screen that is now off go into free grid spots. If there is no free spot, they stay where Windows put them, and the Control Panel says how many didn't fit. Arrange them, then switch layouts or press **Save current page** in the Control Panel to keep the new arrangement.
 

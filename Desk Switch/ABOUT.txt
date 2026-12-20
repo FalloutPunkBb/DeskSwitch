@@ -96,14 +96,13 @@ Arrange the layout, then click a different layout. That arrangement is the one t
 
 Screens
 -------
-On one screen, the icons stay on that screen.
-With more than one screen, the icons stay on the main display.
-Win+P keeps each icon in the same relative spot when the main display changes.
-To keep the icons on a 1080p desk monitor while another screen is the main display,
-put the single word desk in icon-home.txt beside this file.
-The layout buttons move with the other icons.
-Watch-Screens.vbs starts with Windows after Install, and moves the icons a few seconds after the screens change.
-Opening a layout does the same scale.
+Now supports multiple monitors cleanly.
+Each screen setup (such as desk + TV extended, desk only, or TV only) keeps its own icon spots.
+Watch-Screens.vbs starts with Windows after Install. When you switch setups with Win+P or unplug a screen, it waits for the screens to settle and puts back the spots saved for that setup.
+The first time you visit a new screen setup, Desk Switch borrows your layout from a setup you already arranged (preferring one with the same home screen) and maps it onto the new screens.
+Icons that do not fit on a smaller screen are left where Windows puts them, and the Control Panel tells you how many.
+Use Save current page in the Control Panel, or switch layouts, to save your arrangement for the current setup.
+By default the home screen is the main display. To pin icons to one monitor, put that monitor's hardware ID in icon-home.txt beside this file (the older word desk still works).
 A drag is remembered once it has been sitting for a couple of seconds.
 After Win+P, give the icons a moment to settle before dragging again.
 
@@ -112,7 +111,7 @@ Reset positions
 The Reset positions folder is inside Settings and Configs.
 Those shortcuts are not placed on the screen, so a click or a key on the desktop cannot hit them.
 Reset one layout, or Reset all layouts. Reset all layouts also lines the icons up from the top of the main screen.
-A new layout gets its own Reset shortcut in that folder. Reset all layouts covers every layout.
+A new layout gets its own Reset shortcut in that folder. Reset all layouts covers every layout on the current screen setup; spots saved for other screen setups stay.
 
 Adding or removing a whole layout
 ---------------------------------
