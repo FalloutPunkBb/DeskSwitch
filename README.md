@@ -50,8 +50,6 @@ If you deleted the installed folder, the saved layouts went with it. Unzip a new
 
 Double-click `Uninstall.vbs` in the installed folder. That removes this copy's layout buttons, bins, and sign-in watcher. Shortcuts that Install put in Parking are put back on the desktop. Saved layouts stay in the folder until you delete the folder. Program shortcuts stay on the desktop. A taskbar pin is removed when it points at this folder. If another folder is the one that starts with Windows, that copy is left alone.
 
-## Build
-
 ## Screens
 
 Each screen setup keeps its own icon spots. A screen setup is the set of screens that are on, with their resolution, scaling and which one is the main display. For example, desk + TV extended, desk only, and TV only are three setups. When you switch setups with Win+P or by unplugging a screen, the watcher waits until the new setup has held steady for a couple of seconds, then puts back the spots saved for that setup.
@@ -64,7 +62,7 @@ Resetting positions, or Reset all layouts, only clears the spots for the screen 
 
 ## Known limits
 
-- Tested only on the author's own two-monitor desk (one 1080p desk monitor and one TV, both at 100% scaling), on Windows with PowerShell 5.1.
+- Tested only on the author's own two-monitor desk (one 1080p desk monitor at 100% scaling and one 4K TV at 250% scaling), on Windows with PowerShell 5.1.
 - Laptops, docks, and other display scaling (such as 125% or 150%) have not been tested yet.
 
 ## Build
